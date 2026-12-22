@@ -8,6 +8,11 @@ on:
         required: false
         default: "355"
         type: string
+      sub_lane_restart_minutes:
+        description: "Rotate lane-1 and lane-2 after N minutes (0 to disable; default 180 = 3 hours)"
+        required: false
+        default: "180"
+        type: string
       port:
         description: "Local port for master load balancer inside the runner"
         required: false
@@ -35,7 +40,7 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
+  actions: write
 
 jobs:
   master:
@@ -78,8 +83,8 @@ jobs:
             local artifact_name="${lane}-info"
 
             if [ -n "$override" ]; then
-              jq -n --arg name "$lane" --arg url "$override" --arg key "${SECRET_PROXY_KEY:-}" \
-                '{name: $name, url: $url, key: $key}'
+              jq -cn --arg name "$lane" --arg url "$override" --arg key "${SECRET_PROXY_KEY:-}" \
+                '{lane: {name: $name, url: $url, key: $key}, run_id: ""}'
               return 0
             fi
 
@@ -96,7 +101,9 @@ jobs:
                   rm -rf "$out_dir"
                   mkdir -p "$out_dir"
                   if gh run download "$run_id" --repo "$REPO" -n "$artifact_name" -D "$out_dir" >/dev/null 2>&1; then
-                    jq -c '{name: .lane, url: .tunnel_url, key: .proxy_key}' "$out_dir/${artifact_name}.json"
+                    jq -c --arg run_id "$run_id" \
+                      '{lane: {name: .lane, url: .tunnel_url, key: .proxy_key}, run_id: $run_id}' \
+                      "$out_dir/${artifact_name}.json"
                     return 0
                   fi
                 fi
@@ -108,18 +115,22 @@ jobs:
             return 1
           }
 
-          L1_JSON="$(discover_lane "lane-1" "$LANE_1_OVERRIDE")"
-          L2_JSON="$(discover_lane "lane-2" "$LANE_2_OVERRIDE")"
-          LANES_JSON="$(jq -cn --argjson a "$L1_JSON" --argjson b "$L2_JSON" '[$a, $b]')"
+          L1_RES="$(discover_lane "lane-1" "$LANE_1_OVERRIDE")"
+          L2_RES="$(discover_lane "lane-2" "$LANE_2_OVERRIDE")"
+          LANES_JSON="$(jq -cn --argjson a "$L1_RES" --argjson b "$L2_RES" '[$a.lane, $b.lane]')"
+          IDS_JSON="$(jq -cn --argjson a "$L1_RES" --argjson b "$L2_RES" '{lane1: $a.run_id, lane2: $b.run_id}')"
 
           echo "$LANES_JSON" > "$RUNNER_TEMP/lanes.json"
+          echo "$IDS_JSON" > "$RUNNER_TEMP/lane-ids.json"
           echo "Discovered lanes:"
           jq 'map({name, url})' "$RUNNER_TEMP/lanes.json"
+          echo "Discovered run IDs: $(cat "$RUNNER_TEMP/lane-ids.json")"
 
       - name: Start master load balancer and Cloudflare tunnel
         id: start
         env:
           INPUT_DURATION: ${{ inputs.duration_minutes }}
+          INPUT_RESTART: ${{ inputs.sub_lane_restart_minutes }}
           INPUT_PORT: ${{ inputs.port }}
           ALLOW_QUICK: ${{ inputs.allow_quick_tunnel }}
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -139,6 +150,12 @@ jobs:
           if [ "$DURATION" -gt 355 ]; then
             echo "::warning::Clamping duration_minutes from $DURATION to 355 (fits inside GitHub's 360-minute job limit)."
             DURATION=355
+          fi
+
+          RESTART_MIN="${INPUT_RESTART:-180}"
+          if ! [[ "$RESTART_MIN" =~ ^[0-9]+$ ]]; then
+            echo "::error::sub_lane_restart_minutes must be a non-negative integer."
+            exit 1
           fi
 
           PORT="${INPUT_PORT:-8787}"
@@ -169,7 +186,7 @@ jobs:
             HOST="127.0.0.1" \
             PORT="$PORT" \
             PROXY_KEY="$PROXY_KEY_VAL" \
-            LANES_JSON="$(cat "$RUNNER_TEMP/lanes.json")" \
+            LANES_FILE="$RUNNER_TEMP/lanes.json" \
             nohup node scripts/master-lb.mjs </dev/null >"$LB_LOG" 2>&1 &
           LB_PID=$!
           echo "$LB_PID" > "$RUNNER_TEMP/master-lb.pid"
@@ -262,6 +279,7 @@ jobs:
             --arg started_at "$STARTED_AT" \
             --arg expires_at "$EXPIRES_AT" \
             --argjson duration_minutes "$DURATION" \
+            --argjson sub_lane_restart_minutes "$RESTART_MIN" \
             --argjson lanes "$(jq 'map({name, url})' "$RUNNER_TEMP/lanes.json")" \
             '{
               role: "master-lane",
@@ -275,12 +293,14 @@ jobs:
               key_source: $key_source,
               lanes: $lanes,
               duration_minutes: $duration_minutes,
+              sub_lane_restart_minutes: $sub_lane_restart_minutes,
               started_at: $started_at,
               expires_at: $expires_at,
               auto_relaunch: false
             }' > "$RUNNER_TEMP/master-info.json"
 
           echo "duration_minutes=${DURATION}" >> "$GITHUB_OUTPUT"
+          echo "sub_lane_restart_minutes=${RESTART_MIN}" >> "$GITHUB_OUTPUT"
           echo "public_url=${PUBLIC_URL}" >> "$GITHUB_OUTPUT"
 
           {
@@ -289,7 +309,8 @@ jobs:
             echo "- **Permanent URL (Anthropic):** \`${PUBLIC_URL}\`"
             echo "- **Auth:** \`${KEY_SOURCE}\`"
             echo "- **Lanes:** round-robin across lane-1 and lane-2"
-            echo "- **Expires at:** \`${EXPIRES_AT}\` (no auto-relaunch)"
+            echo "- **Sub-lane rotation:** every ${RESTART_MIN} minutes (0 = disabled)"
+            echo "- **Expires at:** \`${EXPIRES_AT}\` (master-lane does not auto-relaunch)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload master info artifact
@@ -300,19 +321,115 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      - name: Hold and monitor master-lane
+      - name: Hold, monitor, and rotate sub-lanes
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           DURATION: ${{ steps.start.outputs.duration_minutes }}
+          RESTART_MIN: ${{ steps.start.outputs.sub_lane_restart_minutes }}
           PORT: ${{ inputs.port }}
           PUBLIC_URL: ${{ steps.start.outputs.public_url }}
+          LANE_1_OVERRIDE: ${{ inputs.lane_1_url }}
+          LANE_2_OVERRIDE: ${{ inputs.lane_2_url }}
         run: |
           set -euo pipefail
           LB_PID="$(cat "$RUNNER_TEMP/master-lb.pid")"
           CF_PID="$(cat "$RUNNER_TEMP/cloudflared.pid")"
           PORT="${PORT:-8787}"
 
-          END_EPOCH=$(( $(date +%s) + DURATION * 60 ))
-          NEXT_HEARTBEAT=$(( $(date +%s) + 1800 ))
+          rotate_sub_lanes() {
+            local left_min="$1"
+            if [ -n "${LANE_1_OVERRIDE:-}" ] || [ -n "${LANE_2_OVERRIDE:-}" ]; then
+              echo "[rotate] skipping rotation because manual lane URL override is set."
+              return 0
+            fi
+            if [ "$left_min" -lt 5 ]; then
+              echo "[rotate] skipping rotation (${left_min}m remaining)."
+              return 0
+            fi
+            if [ "$left_min" -gt 350 ]; then left_min=350; fi
+
+            local old_l1 old_l2
+            old_l1="$(jq -r '.lane1 // empty' "$RUNNER_TEMP/lane-ids.json")"
+            old_l2="$(jq -r '.lane2 // empty' "$RUNNER_TEMP/lane-ids.json")"
+            echo "[rotate] launching replacement lane-1 and lane-2 for ${left_min}m (old: ${old_l1:-none}, ${old_l2:-none})..."
+
+            # Dispatch fresh runs (allow queuing if concurrency group is busy by canceling old only after? No, concurrency cancel-in-progress=false blocks a 2nd run in same group!).
+            # So cancel old lanes briefly after verifying? Wait: lane-1/2 concurrency groups only allow 1 active run per lane.
+            # Swap strategy: cancel old lane-1 first only when restarting, or launch sequentially:
+            # 1) Rotate lane-1 while lane-2 serves all traffic (zero downtime via master-lb failover)
+            # 2) Rotate lane-2 while new lane-1 serves all traffic (zero downtime)
+            rotate_one() {
+              local lane="$1"
+              local old_id="$2"
+              local workflow_file="${lane}.yml"
+              local artifact_name="${lane}-info"
+              local out_dir="$RUNNER_TEMP/${lane}-rot"
+
+              if [ -n "$old_id" ]; then
+                gh run cancel "$old_id" --repo "$REPO" >/dev/null 2>&1 || true
+                for i in $(seq 1 20); do
+                  local st
+                  st="$(gh run view "$old_id" --repo "$REPO" --json status --jq '.status' 2>/dev/null || echo 'completed')"
+                  if [ "$st" = "completed" ]; then break; fi
+                  sleep 3
+                done
+              fi
+
+              gh workflow run "$workflow_file" --repo "$REPO" -f duration_minutes="$left_min" -f port=8787 -f auto_sync=false >/dev/null
+              sleep 4
+
+              local new_id=""
+              for i in $(seq 1 30); do
+                new_id="$(gh api "repos/${REPO}/actions/workflows/${workflow_file}/runs?per_page=1" \
+                  --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)"
+                if [ -n "$new_id" ] && [ "$new_id" != "$old_id" ]; then
+                  local art_count
+                  art_count="$(gh api "repos/${REPO}/actions/runs/${new_id}/artifacts" \
+                    --jq "[.artifacts[] | select(.name == \"${artifact_name}\")] | length" 2>/dev/null || echo 0)"
+                  if [ "${art_count:-0}" -ge 1 ]; then
+                    rm -rf "$out_dir"
+                    mkdir -p "$out_dir"
+                    if gh run download "$new_id" --repo "$REPO" -n "$artifact_name" -D "$out_dir" >/dev/null 2>&1; then
+                      local new_lane_obj
+                      new_lane_obj="$(jq -c '{name: .lane, url: .tunnel_url, key: .proxy_key}' "$out_dir/${artifact_name}.json")"
+                      # Update lanes.json atomically and reload master-lb.
+                      jq --arg name "$lane" --argjson obj "$new_lane_obj" \
+                        'map(if .name == $name then $obj else . end)' \
+                        "$RUNNER_TEMP/lanes.json" > "$RUNNER_TEMP/lanes.json.tmp"
+                      mv "$RUNNER_TEMP/lanes.json.tmp" "$RUNNER_TEMP/lanes.json"
+                      kill -HUP "$LB_PID" 2>/dev/null || true
+
+                      local id_key="lane1"
+                      if [ "$lane" = "lane-2" ]; then id_key="lane2"; fi
+                      jq --arg k "$id_key" --arg v "$new_id" '.[$k] = $v' \
+                        "$RUNNER_TEMP/lane-ids.json" > "$RUNNER_TEMP/lane-ids.json.tmp"
+                      mv "$RUNNER_TEMP/lane-ids.json.tmp" "$RUNNER_TEMP/lane-ids.json"
+                      echo "[rotate] ${lane} swapped to run ${new_id}: $(echo "$new_lane_obj" | jq -r '.url')"
+                      return 0
+                    fi
+                  fi
+                fi
+                sleep 8
+              done
+              echo "::warning::[rotate] timed out waiting for new ${lane} artifact."
+              return 1
+            }
+
+            rotate_one "lane-1" "$old_l1" || true
+            sleep 3
+            rotate_one "lane-2" "$old_l2" || true
+            echo "[rotate] rotation pass complete."
+          }
+
+          START_EPOCH=$(date +%s)
+          END_EPOCH=$(( START_EPOCH + DURATION * 60 ))
+          NEXT_HEARTBEAT=$(( START_EPOCH + 1800 ))
+          NEXT_ROTATE=0
+          if [ "${RESTART_MIN:-0}" -gt 0 ]; then
+            NEXT_ROTATE=$(( START_EPOCH + RESTART_MIN * 60 ))
+          fi
+
           while true; do
             NOW=$(date +%s)
             if [ "$NOW" -ge "$END_EPOCH" ]; then
@@ -328,6 +445,11 @@ jobs:
               echo "::error::cloudflared exited unexpectedly:"
               tail -n 50 "$RUNNER_TEMP/cloudflared.log" || true
               exit 1
+            fi
+            if [ "$NEXT_ROTATE" -gt 0 ] && [ "$NOW" -ge "$NEXT_ROTATE" ]; then
+              LEFT_MIN=$(( (END_EPOCH - NOW + 59) / 60 ))
+              rotate_sub_lanes "$LEFT_MIN"
+              NEXT_ROTATE=$(( $(date +%s) + RESTART_MIN * 60 ))
             fi
             if [ "$NOW" -ge "$NEXT_HEARTBEAT" ]; then
               REMAINING_MIN=$(( (END_EPOCH - NOW + 59) / 60 ))

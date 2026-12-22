@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs"
 import http from "node:http"
 import https from "node:https"
 import crypto from "node:crypto"
@@ -8,32 +9,40 @@ const HOST = process.env.HOST || "127.0.0.1"
 const PORT = Number(process.env.PORT || 8787)
 const PROXY_KEY = process.env.PROXY_KEY || ""
 const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 180_000)
+const LANES_FILE = process.env.LANES_FILE || ""
+
+function normalizeLanes(parsed) {
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new Error("lanes list must be a non-empty JSON array of { name, url, key? }")
+  }
+  return parsed.map((entry, idx) => {
+    if (!entry || typeof entry.url !== "string" || !entry.url.trim()) {
+      throw new Error(`lanes[${idx}] is missing a valid url`)
+    }
+    const parsedUrl = new URL(entry.url.trim())
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      throw new Error(`lanes[${idx}] must use http or https`)
+    }
+    return {
+      name: String(entry.name || `lane-${idx + 1}`),
+      url: entry.url.trim().replace(/\/+$/, ""),
+      key: typeof entry.key === "string" ? entry.key : "",
+      requests: 0,
+      errors: 0,
+      lastStatus: null,
+      lastLatencyMs: null,
+    }
+  })
+}
 
 function parseLanes() {
+  if (LANES_FILE) {
+    const rawFile = fs.readFileSync(LANES_FILE, "utf8")
+    return normalizeLanes(JSON.parse(rawFile))
+  }
   const raw = process.env.LANES_JSON
   if (raw) {
-    const parsed = JSON.parse(raw)
-    if (!Array.isArray(parsed) || parsed.length === 0) {
-      throw new Error("LANES_JSON must be a non-empty JSON array of { name, url, key? }")
-    }
-    return parsed.map((entry, idx) => {
-      if (!entry || typeof entry.url !== "string" || !entry.url.trim()) {
-        throw new Error(`LANES_JSON[${idx}] is missing a valid url`)
-      }
-      const parsedUrl = new URL(entry.url.trim())
-      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-        throw new Error(`LANES_JSON[${idx}] must use http or https`)
-      }
-      return {
-        name: String(entry.name || `lane-${idx + 1}`),
-        url: entry.url.trim().replace(/\/+$/, ""),
-        key: typeof entry.key === "string" ? entry.key : "",
-        requests: 0,
-        errors: 0,
-        lastStatus: null,
-        lastLatencyMs: null,
-      }
-    })
+    return normalizeLanes(JSON.parse(raw))
   }
 
   const urls = (process.env.LANE_URLS || "")
@@ -41,23 +50,15 @@ function parseLanes() {
     .map((s) => s.trim())
     .filter(Boolean)
   if (urls.length === 0) {
-    throw new Error("Set LANES_JSON or LANE_URLS with at least one lane URL")
+    throw new Error("Set LANES_FILE, LANES_JSON, or LANE_URLS with at least one lane URL")
   }
-  return urls.map((url, idx) => {
-    const parsedUrl = new URL(url)
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      throw new Error(`LANE_URLS[${idx}] must use http or https`)
-    }
-    return {
+  return normalizeLanes(
+    urls.map((url, idx) => ({
       name: `lane-${idx + 1}`,
-      url: url.replace(/\/+$/, ""),
+      url,
       key: process.env.LANE_KEY || PROXY_KEY || "",
-      requests: 0,
-      errors: 0,
-      lastStatus: null,
-      lastLatencyMs: null,
-    }
-  })
+    })),
+  )
 }
 
 const HOP_BY_HOP = new Set([
@@ -165,16 +166,23 @@ function forwardToLane(lane, method, pathWithQuery, incomingHeaders, bodyBuf) {
   })
 }
 
-export function createBalancerServer(lanes) {
+export function createBalancerServer(initialLanes) {
+  let lanes = initialLanes
   let nextIdx = 0
   let totalRequests = 0
 
+  function setLanes(nextLanes) {
+    lanes = nextLanes
+    nextIdx = 0
+  }
+
   function pickOrder() {
-    const start = nextIdx % lanes.length
-    nextIdx = (nextIdx + 1) % lanes.length
+    const current = lanes
+    const start = nextIdx % current.length
+    nextIdx = (nextIdx + 1) % current.length
     const order = []
-    for (let i = 0; i < lanes.length; i++) {
-      order.push(lanes[(start + i) % lanes.length])
+    for (let i = 0; i < current.length; i++) {
+      order.push(current[(start + i) % current.length])
     }
     return order
   }
@@ -268,6 +276,7 @@ export function createBalancerServer(lanes) {
     return json(res, 502, { error: "all lanes failed", detail: lastError || "no lanes available" })
   })
 
+  server.setLanes = setLanes
   return server
 }
 
@@ -275,6 +284,34 @@ const isMain = import.meta.url === `file://${process.argv[1]}`
 if (isMain) {
   const lanes = parseLanes()
   const server = createBalancerServer(lanes)
+
+  if (LANES_FILE) {
+    let lastMtime = 0
+    try {
+      lastMtime = fs.statSync(LANES_FILE).mtimeMs
+    } catch {}
+    const reloadLanes = (reason) => {
+      try {
+        const next = normalizeLanes(JSON.parse(fs.readFileSync(LANES_FILE, "utf8")))
+        server.setLanes(next)
+        console.log(`master-lb reloaded ${next.length} lanes (${reason}):`)
+        for (const l of next) console.log(`  - ${l.name}: ${l.url}`)
+      } catch (err) {
+        console.error(`master-lb failed to reload ${LANES_FILE}: ${err.message}`)
+      }
+    }
+    setInterval(() => {
+      try {
+        const mtime = fs.statSync(LANES_FILE).mtimeMs
+        if (mtime !== lastMtime) {
+          lastMtime = mtime
+          reloadLanes("file updated")
+        }
+      } catch {}
+    }, 3000).unref()
+    process.on("SIGHUP", () => reloadLanes("SIGHUP"))
+  }
+
   server.listen(PORT, HOST, () => {
     console.log(`master-lb listening on http://${HOST}:${PORT} (${lanes.length} lanes, round-robin)`)
     for (const l of lanes) {
