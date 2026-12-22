@@ -1,0 +1,243 @@
+name: run-proxy
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "How long to keep the proxy running (max 240 minutes / 4 hours)"
+        required: false
+        default: "240"
+        type: string
+      port:
+        description: "Local port for zen-proxy inside the runner"
+        required: false
+        default: "8787"
+        type: string
+      auto_sync:
+        description: "Run upstream model health probes (may trigger rate limits on shared IPs)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: zen-proxy-test-session
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  serve:
+    name: Run zen-proxy (finite test session)
+    runs-on: ubuntu-latest
+    timeout-minutes: 245
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.2.14"
+
+      - name: Install cloudflared
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o "$RUNNER_TEMP/cloudflared"
+          chmod +x "$RUNNER_TEMP/cloudflared"
+          "$RUNNER_TEMP/cloudflared" --version
+
+      - name: Run zen-proxy and expose via Cloudflare quick tunnel
+        env:
+          INPUT_DURATION: ${{ inputs.duration_minutes }}
+          INPUT_PORT: ${{ inputs.port }}
+          INPUT_AUTO_SYNC: ${{ inputs.auto_sync }}
+          SECRET_PROXY_KEY: ${{ secrets.PROXY_KEY }}
+          SECRET_ZEN_KEY: ${{ secrets.ZEN_KEY }}
+        run: |
+          set -euo pipefail
+
+          # Validate and clamp duration to 1..240 minutes (4 hours max, no auto-relaunch).
+          DURATION="${INPUT_DURATION:-240}"
+          if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -lt 1 ]; then
+            echo "::error::duration_minutes must be a positive integer (1-240)."
+            exit 1
+          fi
+          if [ "$DURATION" -gt 240 ]; then
+            echo "::warning::Clamping duration_minutes from $DURATION to 240 (4-hour max)."
+            DURATION=240
+          fi
+
+          PORT="${INPUT_PORT:-8787}"
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+            echo "::error::port must be an integer between 1024 and 65535."
+            exit 1
+          fi
+
+          if [ "${INPUT_AUTO_SYNC:-false}" = "true" ]; then
+            AUTO_SYNC_VAL="1"
+          else
+            AUTO_SYNC_VAL="0"
+          fi
+
+          # Require a proxy key on the public tunnel URL. Prefer repo secret PROXY_KEY;
+          # otherwise generate a one-time ephemeral key for this session.
+          if [ -n "${SECRET_PROXY_KEY:-}" ]; then
+            PROXY_KEY_VAL="$SECRET_PROXY_KEY"
+            KEY_SOURCE="repository secret PROXY_KEY"
+          else
+            PROXY_KEY_VAL="$(openssl rand -hex 24)"
+            KEY_SOURCE="ephemeral key generated for this run"
+          fi
+
+          # Isolate ZEN_PROXY_CONFIG in its own directory to avoid Bun's fs.watch
+          # crashing with EACCES on unreadable root-owned subdirs in /tmp.
+          CFG_DIR="$RUNNER_TEMP/zen-proxy-cfg"
+          mkdir -p "$CFG_DIR"
+          printf '{}\n' > "$CFG_DIR/zen-proxy.json"
+
+          PROXY_LOG="$RUNNER_TEMP/zen-proxy.log"
+          CF_LOG="$RUNNER_TEMP/cloudflared.log"
+
+          PROXY_PID=""
+          CF_PID=""
+          cleanup() {
+            echo "Shutting down zen-proxy and cloudflared..."
+            if [ -n "$CF_PID" ] && kill -0 "$CF_PID" 2>/dev/null; then
+              kill "$CF_PID" 2>/dev/null || true
+              wait "$CF_PID" 2>/dev/null || true
+            fi
+            if [ -n "$PROXY_PID" ] && kill -0 "$PROXY_PID" 2>/dev/null; then
+              kill "$PROXY_PID" 2>/dev/null || true
+              wait "$PROXY_PID" 2>/dev/null || true
+            fi
+            echo "Session ended."
+          }
+          trap cleanup EXIT INT TERM
+
+          HOST="127.0.0.1" \
+          PORT="$PORT" \
+          PROXY_KEY="$PROXY_KEY_VAL" \
+          ZEN_KEY="${SECRET_ZEN_KEY:-}" \
+          TRUST_FORWARDED="1" \
+          AUTO_SYNC="$AUTO_SYNC_VAL" \
+          ZEN_PROXY_CONFIG="$CFG_DIR/zen-proxy.json" \
+          bun zen-proxy.mjs > "$PROXY_LOG" 2>&1 &
+          PROXY_PID=$!
+
+          READY=0
+          for i in $(seq 1 40); do
+            if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+              echo "::error::zen-proxy exited early:"
+              cat "$PROXY_LOG"
+              exit 1
+            fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::zen-proxy did not become ready on port $PORT."
+            cat "$PROXY_LOG"
+            exit 1
+          fi
+
+          "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" > "$CF_LOG" 2>&1 &
+          CF_PID=$!
+
+          TUNNEL_URL=""
+          for i in $(seq 1 60); do
+            TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            if ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "::error::cloudflared exited early:"
+              cat "$CF_LOG"
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "::error::Timed out waiting for trycloudflare.com URL."
+            cat "$CF_LOG"
+            exit 1
+          fi
+
+          echo "================================================================"
+          echo "zen-proxy is live (finite session: ${DURATION}m, no auto-relaunch)"
+          echo "Base URL (OpenAI):    ${TUNNEL_URL}/v1"
+          echo "Base URL (Anthropic): ${TUNNEL_URL}"
+          echo "Health check:         ${TUNNEL_URL}/health"
+          if [ -z "${SECRET_PROXY_KEY:-}" ]; then
+            echo "API key (PROXY_KEY):  ${PROXY_KEY_VAL}  (${KEY_SOURCE})"
+          else
+            echo "API key (PROXY_KEY):  <set from ${KEY_SOURCE}>"
+          fi
+          echo "================================================================"
+
+          {
+            echo "### zen-proxy test session"
+            echo "- **Base URL (OpenAI):** \`${TUNNEL_URL}/v1\`"
+            echo "- **Base URL (Anthropic):** \`${TUNNEL_URL}\`"
+            echo "- **Health:** \`${TUNNEL_URL}/health\`"
+            echo "- **Auth:** \`${KEY_SOURCE}\` (send as \`Authorization: Bearer <key>\` or \`x-api-key: <key>\`)"
+            echo "- **Duration:** ${DURATION} minutes (stops automatically; no auto-relaunch)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Verify local health and public tunnel reachability (wait for DNS propagation).
+          echo "Verifying tunnel reachability..."
+          TUNNEL_OK=0
+          for i in $(seq 1 20); do
+            if curl -fsS --max-time 10 "${TUNNEL_URL}/health" >/dev/null 2>&1; then
+              TUNNEL_OK=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$TUNNEL_OK" -eq 1 ]; then
+            echo "Tunnel /health OK:"
+            curl -fsS --max-time 10 "${TUNNEL_URL}/health"; echo
+            echo "Tunnel /v1/models check:"
+            MODELS_CODE="$(curl -sS --max-time 15 -o /tmp/models-check.json -w '%{http_code}' -H "Authorization: Bearer ${PROXY_KEY_VAL}" "${TUNNEL_URL}/v1/models" || echo '000')"
+            echo "HTTP ${MODELS_CODE}"
+            if [ "$MODELS_CODE" = "200" ]; then
+              jq -r '{count: (.data | length)}' /tmp/models-check.json || true
+            fi
+          else
+            echo "::warning::Tunnel URL did not answer /health yet (DNS may still be propagating)."
+          fi
+
+          # Monitor loop for the configured duration; no auto-relaunch on exit.
+          END_EPOCH=$(( $(date +%s) + DURATION * 60 ))
+          NEXT_HEARTBEAT=$(( $(date +%s) + 1800 ))
+          while true; do
+            NOW=$(date +%s)
+            if [ "$NOW" -ge "$END_EPOCH" ]; then
+              echo "Reached ${DURATION}-minute limit. Stopping cleanly (no auto-relaunch)."
+              break
+            fi
+            if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+              echo "::error::zen-proxy process exited unexpectedly:"
+              tail -n 50 "$PROXY_LOG" || true
+              exit 1
+            fi
+            if ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "::error::cloudflared process exited unexpectedly:"
+              tail -n 50 "$CF_LOG" || true
+              exit 1
+            fi
+            if [ "$NOW" -ge "$NEXT_HEARTBEAT" ]; then
+              REMAINING_MIN=$(( (END_EPOCH - NOW + 59) / 60 ))
+              echo "[heartbeat] running — ~${REMAINING_MIN}m remaining (${TUNNEL_URL})"
+              NEXT_HEARTBEAT=$(( NOW + 1800 ))
+            fi
+            SLEEP_FOR=30
+            LEFT=$(( END_EPOCH - NOW ))
+            if [ "$LEFT" -lt "$SLEEP_FOR" ]; then SLEEP_FOR="$LEFT"; fi
+            sleep "$SLEEP_FOR"
+          done
