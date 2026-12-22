@@ -1,0 +1,329 @@
+name: master-lane
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "How long to keep master-lane online (max 355 minutes / ~6h runner ceiling)"
+        required: false
+        default: "355"
+        type: string
+      port:
+        description: "Local port for master load balancer inside the runner"
+        required: false
+        default: "8787"
+        type: string
+      lane_1_url:
+        description: "Optional manual override URL for lane-1 (leave empty to auto-discover running lane-1)"
+        required: false
+        default: ""
+        type: string
+      lane_2_url:
+        description: "Optional manual override URL for lane-2 (leave empty to auto-discover running lane-2)"
+        required: false
+        default: ""
+        type: string
+      allow_quick_tunnel:
+        description: "Use a temporary trycloudflare.com URL if CLOUDFLARE_TUNNEL_TOKEN secret is not set"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: zen-proxy-master-lane
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  master:
+    name: master-lane (round-robin LB over lane-1 & lane-2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install cloudflared
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o "$RUNNER_TEMP/cloudflared"
+          chmod +x "$RUNNER_TEMP/cloudflared"
+          "$RUNNER_TEMP/cloudflared" --version
+
+      - name: Discover running lane-1 and lane-2 endpoints
+        id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          LANE_1_OVERRIDE: ${{ inputs.lane_1_url }}
+          LANE_2_OVERRIDE: ${{ inputs.lane_2_url }}
+          SECRET_PROXY_KEY: ${{ secrets.PROXY_KEY }}
+        run: |
+          set -euo pipefail
+
+          discover_lane() {
+            local lane="$1"
+            local override="$2"
+            local workflow_file="${lane}.yml"
+            local artifact_name="${lane}-info"
+
+            if [ -n "$override" ]; then
+              jq -n --arg name "$lane" --arg url "$override" --arg key "${SECRET_PROXY_KEY:-}" \
+                '{name: $name, url: $url, key: $key}'
+              return 0
+            fi
+
+            local out_dir="$RUNNER_TEMP/${lane}-art"
+            for i in $(seq 1 36); do
+              local run_id
+              run_id="$(gh api "repos/${REPO}/actions/workflows/${workflow_file}/runs?status=in_progress&per_page=1" \
+                --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)"
+              if [ -n "$run_id" ]; then
+                local art_count
+                art_count="$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts" \
+                  --jq "[.artifacts[] | select(.name == \"${artifact_name}\")] | length" 2>/dev/null || echo 0)"
+                if [ "${art_count:-0}" -ge 1 ]; then
+                  rm -rf "$out_dir"
+                  mkdir -p "$out_dir"
+                  if gh run download "$run_id" --repo "$REPO" -n "$artifact_name" -D "$out_dir" >/dev/null 2>&1; then
+                    jq -c '{name: .lane, url: .tunnel_url, key: .proxy_key}' "$out_dir/${artifact_name}.json"
+                    return 0
+                  fi
+                fi
+              fi
+              echo "Waiting for ${lane} (${i}/36)..." >&2
+              sleep 10
+            done
+            echo "::error::Could not discover an active ${lane} run with artifact ${artifact_name}." >&2
+            return 1
+          }
+
+          L1_JSON="$(discover_lane "lane-1" "$LANE_1_OVERRIDE")"
+          L2_JSON="$(discover_lane "lane-2" "$LANE_2_OVERRIDE")"
+          LANES_JSON="$(jq -cn --argjson a "$L1_JSON" --argjson b "$L2_JSON" '[$a, $b]')"
+
+          echo "$LANES_JSON" > "$RUNNER_TEMP/lanes.json"
+          echo "Discovered lanes:"
+          jq 'map({name, url})' "$RUNNER_TEMP/lanes.json"
+
+      - name: Start master load balancer and Cloudflare tunnel
+        id: start
+        env:
+          INPUT_DURATION: ${{ inputs.duration_minutes }}
+          INPUT_PORT: ${{ inputs.port }}
+          ALLOW_QUICK: ${{ inputs.allow_quick_tunnel }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          CF_PUBLIC_URL: ${{ vars.CLOUDFLARE_PUBLIC_URL }}
+          SECRET_PROXY_KEY: ${{ secrets.PROXY_KEY }}
+        run: |
+          set -euo pipefail
+
+          DURATION="${INPUT_DURATION:-355}"
+          if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -lt 1 ]; then
+            echo "::error::duration_minutes must be a positive integer (1-355)."
+            exit 1
+          fi
+          if [ "$DURATION" -gt 355 ]; then
+            echo "::warning::Clamping duration_minutes from $DURATION to 355 (fits inside GitHub's 360-minute job limit)."
+            DURATION=355
+          fi
+
+          PORT="${INPUT_PORT:-8787}"
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+            echo "::error::port must be an integer between 1024 and 65535."
+            exit 1
+          fi
+
+          if [ -z "${CF_TOKEN:-}" ] && [ "${ALLOW_QUICK:-false}" != "true" ]; then
+            echo "::error::Missing repository secret CLOUDFLARE_TUNNEL_TOKEN. Link your Cloudflare Tunnel token as a repo secret (or set allow_quick_tunnel=true for a temporary URL)."
+            exit 1
+          fi
+
+          if [ -n "${SECRET_PROXY_KEY:-}" ]; then
+            PROXY_KEY_VAL="$SECRET_PROXY_KEY"
+            KEY_SOURCE="repository secret PROXY_KEY"
+            KEY_EXPORT="<from secret PROXY_KEY>"
+          else
+            PROXY_KEY_VAL="$(openssl rand -hex 24)"
+            KEY_SOURCE="ephemeral key generated for this run"
+            KEY_EXPORT="$PROXY_KEY_VAL"
+          fi
+
+          LB_LOG="$RUNNER_TEMP/master-lb.log"
+          CF_LOG="$RUNNER_TEMP/cloudflared.log"
+
+          env -u RUNNER_TRACKING_ID \
+            HOST="127.0.0.1" \
+            PORT="$PORT" \
+            PROXY_KEY="$PROXY_KEY_VAL" \
+            LANES_JSON="$(cat "$RUNNER_TEMP/lanes.json")" \
+            nohup node scripts/master-lb.mjs </dev/null >"$LB_LOG" 2>&1 &
+          LB_PID=$!
+          echo "$LB_PID" > "$RUNNER_TEMP/master-lb.pid"
+
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            if ! kill -0 "$LB_PID" 2>/dev/null; then
+              echo "::error::master-lb exited early:"
+              cat "$LB_LOG"
+              exit 1
+            fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::master-lb did not become ready on port $PORT."
+            cat "$LB_LOG"
+            exit 1
+          fi
+
+          PUBLIC_URL=""
+          TUNNEL_MODE=""
+          if [ -n "${CF_TOKEN:-}" ]; then
+            TUNNEL_MODE="named-cloudflare-tunnel"
+            env -u RUNNER_TRACKING_ID \
+              TUNNEL_TOKEN="$CF_TOKEN" \
+              nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate run --url "http://127.0.0.1:${PORT}" </dev/null >"$CF_LOG" 2>&1 &
+            CF_PID=$!
+            PUBLIC_URL="${CF_PUBLIC_URL:-<configured hostname in Cloudflare Zero Trust>}"
+            sleep 4
+            if ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "::error::cloudflared named tunnel exited early:"
+              cat "$CF_LOG"
+              exit 1
+            fi
+          else
+            TUNNEL_MODE="quick-tunnel"
+            env -u RUNNER_TRACKING_ID \
+              nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" </dev/null >"$CF_LOG" 2>&1 &
+            CF_PID=$!
+            for i in $(seq 1 60); do
+              PUBLIC_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+              if [ -n "$PUBLIC_URL" ]; then break; fi
+              if ! kill -0 "$CF_PID" 2>/dev/null; then
+                echo "::error::cloudflared quick tunnel exited early:"
+                cat "$CF_LOG"
+                exit 1
+              fi
+              sleep 1
+            done
+            if [ -z "$PUBLIC_URL" ]; then
+              echo "::error::Timed out waiting for trycloudflare.com URL."
+              cat "$CF_LOG"
+              exit 1
+            fi
+          fi
+          echo "$CF_PID" > "$RUNNER_TEMP/cloudflared.pid"
+
+          STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          EXPIRES_AT="$(date -u -d "+${DURATION} minutes" +%Y-%m-%dT%H:%M:%SZ)"
+          jq -n \
+            --arg public_url "$PUBLIC_URL" \
+            --arg tunnel_mode "$TUNNEL_MODE" \
+            --arg proxy_key "$KEY_EXPORT" \
+            --arg key_source "$KEY_SOURCE" \
+            --arg started_at "$STARTED_AT" \
+            --arg expires_at "$EXPIRES_AT" \
+            --argjson duration_minutes "$DURATION" \
+            --argjson lanes "$(jq 'map({name, url})' "$RUNNER_TEMP/lanes.json")" \
+            '{
+              role: "master-lane",
+              strategy: "round-robin",
+              tunnel_mode: $tunnel_mode,
+              public_url: $public_url,
+              proxy_key: $proxy_key,
+              key_source: $key_source,
+              lanes: $lanes,
+              duration_minutes: $duration_minutes,
+              started_at: $started_at,
+              expires_at: $expires_at,
+              auto_relaunch: false
+            }' > "$RUNNER_TEMP/master-info.json"
+
+          echo "duration_minutes=${DURATION}" >> "$GITHUB_OUTPUT"
+          echo "public_url=${PUBLIC_URL}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### master-lane (${TUNNEL_MODE})"
+            echo "- **Public URL:** \`${PUBLIC_URL}\`"
+            echo "- **Auth:** \`${KEY_SOURCE}\`"
+            echo "- **Lanes:** round-robin across lane-1 and lane-2"
+            echo "- **Expires at:** \`${EXPIRES_AT}\` (no auto-relaunch)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload master info artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: master-info
+          path: ${{ runner.temp }}/master-info.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Hold and monitor master-lane
+        env:
+          DURATION: ${{ steps.start.outputs.duration_minutes }}
+          PORT: ${{ inputs.port }}
+          PUBLIC_URL: ${{ steps.start.outputs.public_url }}
+        run: |
+          set -euo pipefail
+          LB_PID="$(cat "$RUNNER_TEMP/master-lb.pid")"
+          CF_PID="$(cat "$RUNNER_TEMP/cloudflared.pid")"
+          PORT="${PORT:-8787}"
+
+          END_EPOCH=$(( $(date +%s) + DURATION * 60 ))
+          NEXT_HEARTBEAT=$(( $(date +%s) + 1800 ))
+          while true; do
+            NOW=$(date +%s)
+            if [ "$NOW" -ge "$END_EPOCH" ]; then
+              echo "master-lane reached ${DURATION}-minute limit. Stopping cleanly."
+              break
+            fi
+            if ! kill -0 "$LB_PID" 2>/dev/null; then
+              echo "::error::master-lb exited unexpectedly:"
+              tail -n 50 "$RUNNER_TEMP/master-lb.log" || true
+              exit 1
+            fi
+            if ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "::error::cloudflared exited unexpectedly:"
+              tail -n 50 "$RUNNER_TEMP/cloudflared.log" || true
+              exit 1
+            fi
+            if [ "$NOW" -ge "$NEXT_HEARTBEAT" ]; then
+              REMAINING_MIN=$(( (END_EPOCH - NOW + 59) / 60 ))
+              STATS="$(curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/health" 2>/dev/null || echo 'health-unavailable')"
+              echo "[heartbeat] master-lane alive — ~${REMAINING_MIN}m remaining (${PUBLIC_URL}) stats=${STATS}"
+              NEXT_HEARTBEAT=$(( NOW + 1800 ))
+            fi
+            SLEEP_FOR=30
+            LEFT=$(( END_EPOCH - NOW ))
+            if [ "$LEFT" -lt "$SLEEP_FOR" ]; then SLEEP_FOR="$LEFT"; fi
+            sleep "$SLEEP_FOR"
+          done
+
+      - name: Stop master-lane
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/master-lb.pid"; do
+            if [ -f "$f" ]; then
+              PID="$(cat "$f" || true)"
+              if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+                kill "$PID" 2>/dev/null || true
+                wait "$PID" 2>/dev/null || true
+              fi
+              rm -f "$f"
+            fi
+          done
+          echo "master-lane stopped cleanly."

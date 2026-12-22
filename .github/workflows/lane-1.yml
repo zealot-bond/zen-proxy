@@ -1,0 +1,245 @@
+name: lane-1
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "How long to keep lane-1 running (max 350 minutes)"
+        required: false
+        default: "350"
+        type: string
+      port:
+        description: "Local port for zen-proxy inside the runner"
+        required: false
+        default: "8787"
+        type: string
+      auto_sync:
+        description: "Run upstream model health probes (may trigger rate limits on shared IPs)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: zen-proxy-lane-1
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  serve:
+    name: zen-proxy lane-1
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.2.14"
+
+      - name: Install cloudflared
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o "$RUNNER_TEMP/cloudflared"
+          chmod +x "$RUNNER_TEMP/cloudflared"
+          "$RUNNER_TEMP/cloudflared" --version
+
+      - name: Start zen-proxy lane-1 and Cloudflare quick tunnel
+        id: start
+        env:
+          LANE_NAME: lane-1
+          INPUT_DURATION: ${{ inputs.duration_minutes }}
+          INPUT_PORT: ${{ inputs.port }}
+          INPUT_AUTO_SYNC: ${{ inputs.auto_sync }}
+          SECRET_PROXY_KEY: ${{ secrets.PROXY_KEY }}
+          SECRET_ZEN_KEY: ${{ secrets.ZEN_KEY }}
+        run: |
+          set -euo pipefail
+
+          DURATION="${INPUT_DURATION:-350}"
+          if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -lt 1 ]; then
+            echo "::error::duration_minutes must be a positive integer (1-350)."
+            exit 1
+          fi
+          if [ "$DURATION" -gt 350 ]; then
+            echo "::warning::Clamping duration_minutes from $DURATION to 350 (fits inside 360-minute runner limit)."
+            DURATION=350
+          fi
+
+          PORT="${INPUT_PORT:-8787}"
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+            echo "::error::port must be an integer between 1024 and 65535."
+            exit 1
+          fi
+
+          AUTO_SYNC_VAL="0"
+          if [ "${INPUT_AUTO_SYNC:-false}" = "true" ]; then
+            AUTO_SYNC_VAL="1"
+          fi
+
+          if [ -n "${SECRET_PROXY_KEY:-}" ]; then
+            PROXY_KEY_VAL="$SECRET_PROXY_KEY"
+            KEY_SOURCE="repository secret PROXY_KEY"
+          else
+            PROXY_KEY_VAL="$(openssl rand -hex 24)"
+            KEY_SOURCE="ephemeral key generated for this run"
+          fi
+
+          CFG_DIR="$RUNNER_TEMP/zen-proxy-cfg"
+          mkdir -p "$CFG_DIR"
+          printf '{}\n' > "$CFG_DIR/zen-proxy.json"
+
+          PROXY_LOG="$RUNNER_TEMP/zen-proxy.log"
+          CF_LOG="$RUNNER_TEMP/cloudflared.log"
+
+          env -u RUNNER_TRACKING_ID \
+            HOST="127.0.0.1" \
+            PORT="$PORT" \
+            PROXY_KEY="$PROXY_KEY_VAL" \
+            ZEN_KEY="${SECRET_ZEN_KEY:-}" \
+            TRUST_FORWARDED="1" \
+            AUTO_SYNC="$AUTO_SYNC_VAL" \
+            ZEN_PROXY_CONFIG="$CFG_DIR/zen-proxy.json" \
+            nohup bun zen-proxy.mjs </dev/null >"$PROXY_LOG" 2>&1 &
+          PROXY_PID=$!
+          echo "$PROXY_PID" > "$RUNNER_TEMP/zen-proxy.pid"
+
+          READY=0
+          for i in $(seq 1 40); do
+            if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+              echo "::error::zen-proxy exited early:"
+              cat "$PROXY_LOG"
+              exit 1
+            fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::zen-proxy did not become ready on port $PORT."
+            cat "$PROXY_LOG"
+            exit 1
+          fi
+
+          env -u RUNNER_TRACKING_ID \
+            nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" </dev/null >"$CF_LOG" 2>&1 &
+          CF_PID=$!
+          echo "$CF_PID" > "$RUNNER_TEMP/cloudflared.pid"
+
+          TUNNEL_URL=""
+          for i in $(seq 1 60); do
+            TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            if ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "::error::cloudflared exited early:"
+              cat "$CF_LOG"
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "::error::Timed out waiting for trycloudflare.com URL."
+            cat "$CF_LOG"
+            exit 1
+          fi
+
+          STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          EXPIRES_AT="$(date -u -d "+${DURATION} minutes" +%Y-%m-%dT%H:%M:%SZ)"
+          jq -n \
+            --arg lane "$LANE_NAME" \
+            --arg tunnel_url "$TUNNEL_URL" \
+            --arg proxy_key "$PROXY_KEY_VAL" \
+            --arg key_source "$KEY_SOURCE" \
+            --arg started_at "$STARTED_AT" \
+            --arg expires_at "$EXPIRES_AT" \
+            --argjson duration_minutes "$DURATION" \
+            '{
+              lane: $lane,
+              tunnel_url: $tunnel_url,
+              proxy_key: $proxy_key,
+              key_source: $key_source,
+              duration_minutes: $duration_minutes,
+              started_at: $started_at,
+              expires_at: $expires_at,
+              auto_relaunch: false
+            }' > "$RUNNER_TEMP/${LANE_NAME}-info.json"
+
+          echo "duration_minutes=${DURATION}" >> "$GITHUB_OUTPUT"
+          echo "tunnel_url=${TUNNEL_URL}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### ${LANE_NAME}"
+            echo "- **Tunnel URL:** \`${TUNNEL_URL}\`"
+            echo "- **Auth:** \`${KEY_SOURCE}\`"
+            echo "- **Expires at:** \`${EXPIRES_AT}\` (no auto-relaunch)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload lane-1 info artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lane-1-info
+          path: ${{ runner.temp }}/lane-1-info.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Hold and monitor lane-1
+        env:
+          DURATION: ${{ steps.start.outputs.duration_minutes }}
+          TUNNEL_URL: ${{ steps.start.outputs.tunnel_url }}
+        run: |
+          set -euo pipefail
+          PROXY_PID="$(cat "$RUNNER_TEMP/zen-proxy.pid")"
+          CF_PID="$(cat "$RUNNER_TEMP/cloudflared.pid")"
+
+          END_EPOCH=$(( $(date +%s) + DURATION * 60 ))
+          NEXT_HEARTBEAT=$(( $(date +%s) + 1800 ))
+          while true; do
+            NOW=$(date +%s)
+            if [ "$NOW" -ge "$END_EPOCH" ]; then
+              echo "lane-1 reached ${DURATION}-minute limit. Stopping cleanly."
+              break
+            fi
+            if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+              echo "::error::zen-proxy exited unexpectedly:"
+              tail -n 50 "$RUNNER_TEMP/zen-proxy.log" || true
+              exit 1
+            fi
+            if ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "::error::cloudflared exited unexpectedly:"
+              tail -n 50 "$RUNNER_TEMP/cloudflared.log" || true
+              exit 1
+            fi
+            if [ "$NOW" -ge "$NEXT_HEARTBEAT" ]; then
+              REMAINING_MIN=$(( (END_EPOCH - NOW + 59) / 60 ))
+              echo "[heartbeat] lane-1 alive — ~${REMAINING_MIN}m remaining (${TUNNEL_URL})"
+              NEXT_HEARTBEAT=$(( NOW + 1800 ))
+            fi
+            SLEEP_FOR=30
+            LEFT=$(( END_EPOCH - NOW ))
+            if [ "$LEFT" -lt "$SLEEP_FOR" ]; then SLEEP_FOR="$LEFT"; fi
+            sleep "$SLEEP_FOR"
+          done
+
+      - name: Stop lane-1
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/zen-proxy.pid"; do
+            if [ -f "$f" ]; then
+              PID="$(cat "$f" || true)"
+              if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+                kill "$PID" 2>/dev/null || true
+                wait "$PID" 2>/dev/null || true
+              fi
+              rm -f "$f"
+            fi
+          done
+          echo "lane-1 stopped cleanly."
