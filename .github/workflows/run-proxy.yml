@@ -49,7 +49,8 @@ jobs:
           chmod +x "$RUNNER_TEMP/cloudflared"
           "$RUNNER_TEMP/cloudflared" --version
 
-      - name: Run zen-proxy and expose via Cloudflare quick tunnel
+      - name: Start zen-proxy and Cloudflare quick tunnel
+        id: start
         env:
           INPUT_DURATION: ${{ inputs.duration_minutes }}
           INPUT_PORT: ${{ inputs.port }}
@@ -87,9 +88,11 @@ jobs:
           if [ -n "${SECRET_PROXY_KEY:-}" ]; then
             PROXY_KEY_VAL="$SECRET_PROXY_KEY"
             KEY_SOURCE="repository secret PROXY_KEY"
+            KEY_EXPORT="<from secret PROXY_KEY>"
           else
             PROXY_KEY_VAL="$(openssl rand -hex 24)"
             KEY_SOURCE="ephemeral key generated for this run"
+            KEY_EXPORT="$PROXY_KEY_VAL"
           fi
 
           # Isolate ZEN_PROXY_CONFIG in its own directory to avoid Bun's fs.watch
@@ -101,31 +104,19 @@ jobs:
           PROXY_LOG="$RUNNER_TEMP/zen-proxy.log"
           CF_LOG="$RUNNER_TEMP/cloudflared.log"
 
-          PROXY_PID=""
-          CF_PID=""
-          cleanup() {
-            echo "Shutting down zen-proxy and cloudflared..."
-            if [ -n "$CF_PID" ] && kill -0 "$CF_PID" 2>/dev/null; then
-              kill "$CF_PID" 2>/dev/null || true
-              wait "$CF_PID" 2>/dev/null || true
-            fi
-            if [ -n "$PROXY_PID" ] && kill -0 "$PROXY_PID" 2>/dev/null; then
-              kill "$PROXY_PID" 2>/dev/null || true
-              wait "$PROXY_PID" 2>/dev/null || true
-            fi
-            echo "Session ended."
-          }
-          trap cleanup EXIT INT TERM
-
-          HOST="127.0.0.1" \
-          PORT="$PORT" \
-          PROXY_KEY="$PROXY_KEY_VAL" \
-          ZEN_KEY="${SECRET_ZEN_KEY:-}" \
-          TRUST_FORWARDED="1" \
-          AUTO_SYNC="$AUTO_SYNC_VAL" \
-          ZEN_PROXY_CONFIG="$CFG_DIR/zen-proxy.json" \
-          bun zen-proxy.mjs > "$PROXY_LOG" 2>&1 &
+          # Clear RUNNER_TRACKING_ID so GitHub Actions does not kill both daemons
+          # between steps; the final `if: always()` step stops them by PID.
+          env -u RUNNER_TRACKING_ID \
+            HOST="127.0.0.1" \
+            PORT="$PORT" \
+            PROXY_KEY="$PROXY_KEY_VAL" \
+            ZEN_KEY="${SECRET_ZEN_KEY:-}" \
+            TRUST_FORWARDED="1" \
+            AUTO_SYNC="$AUTO_SYNC_VAL" \
+            ZEN_PROXY_CONFIG="$CFG_DIR/zen-proxy.json" \
+            nohup bun zen-proxy.mjs </dev/null >"$PROXY_LOG" 2>&1 &
           PROXY_PID=$!
+          echo "$PROXY_PID" > "$RUNNER_TEMP/zen-proxy.pid"
 
           READY=0
           for i in $(seq 1 40); do
@@ -146,8 +137,10 @@ jobs:
             exit 1
           fi
 
-          "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" > "$CF_LOG" 2>&1 &
+          env -u RUNNER_TRACKING_ID \
+            nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" </dev/null >"$CF_LOG" 2>&1 &
           CF_PID=$!
+          echo "$CF_PID" > "$RUNNER_TEMP/cloudflared.pid"
 
           TUNNEL_URL=""
           for i in $(seq 1 60); do
@@ -168,16 +161,42 @@ jobs:
             exit 1
           fi
 
+          STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          EXPIRES_AT="$(date -u -d "+${DURATION} minutes" +%Y-%m-%dT%H:%M:%SZ)"
+          jq -n \
+            --arg tunnel_url "$TUNNEL_URL" \
+            --arg openai_base_url "${TUNNEL_URL}/v1" \
+            --arg anthropic_base_url "$TUNNEL_URL" \
+            --arg health_url "${TUNNEL_URL}/health" \
+            --arg proxy_key "$KEY_EXPORT" \
+            --arg key_source "$KEY_SOURCE" \
+            --arg started_at "$STARTED_AT" \
+            --arg expires_at "$EXPIRES_AT" \
+            --argjson duration_minutes "$DURATION" \
+            '{
+              tunnel_url: $tunnel_url,
+              openai_base_url: $openai_base_url,
+              anthropic_base_url: $anthropic_base_url,
+              health_url: $health_url,
+              proxy_key: $proxy_key,
+              key_source: $key_source,
+              duration_minutes: $duration_minutes,
+              started_at: $started_at,
+              expires_at: $expires_at,
+              auto_relaunch: false
+            }' > "$RUNNER_TEMP/session-info.json"
+
+          echo "duration_minutes=${DURATION}" >> "$GITHUB_OUTPUT"
+          echo "tunnel_url=${TUNNEL_URL}" >> "$GITHUB_OUTPUT"
+          echo "key_source=${KEY_SOURCE}" >> "$GITHUB_OUTPUT"
+
           echo "================================================================"
           echo "zen-proxy is live (finite session: ${DURATION}m, no auto-relaunch)"
           echo "Base URL (OpenAI):    ${TUNNEL_URL}/v1"
           echo "Base URL (Anthropic): ${TUNNEL_URL}"
           echo "Health check:         ${TUNNEL_URL}/health"
-          if [ -z "${SECRET_PROXY_KEY:-}" ]; then
-            echo "API key (PROXY_KEY):  ${PROXY_KEY_VAL}  (${KEY_SOURCE})"
-          else
-            echo "API key (PROXY_KEY):  <set from ${KEY_SOURCE}>"
-          fi
+          echo "API key (PROXY_KEY):  ${KEY_EXPORT}  (${KEY_SOURCE})"
+          echo "Expires at:           ${EXPIRES_AT}"
           echo "================================================================"
 
           {
@@ -186,10 +205,26 @@ jobs:
             echo "- **Base URL (Anthropic):** \`${TUNNEL_URL}\`"
             echo "- **Health:** \`${TUNNEL_URL}/health\`"
             echo "- **Auth:** \`${KEY_SOURCE}\` (send as \`Authorization: Bearer <key>\` or \`x-api-key: <key>\`)"
-            echo "- **Duration:** ${DURATION} minutes (stops automatically; no auto-relaunch)"
+            echo "- **Duration:** ${DURATION} minutes (ends \`${EXPIRES_AT}\`; no auto-relaunch)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Verify local health and public tunnel reachability (wait for DNS propagation).
+      - name: Upload session info artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-info
+          path: ${{ runner.temp }}/session-info.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Hold and monitor session
+        env:
+          DURATION: ${{ steps.start.outputs.duration_minutes }}
+          TUNNEL_URL: ${{ steps.start.outputs.tunnel_url }}
+        run: |
+          set -euo pipefail
+          PROXY_PID="$(cat "$RUNNER_TEMP/zen-proxy.pid")"
+          CF_PID="$(cat "$RUNNER_TEMP/cloudflared.pid")"
+
           echo "Verifying tunnel reachability..."
           TUNNEL_OK=0
           for i in $(seq 1 20); do
@@ -202,12 +237,6 @@ jobs:
           if [ "$TUNNEL_OK" -eq 1 ]; then
             echo "Tunnel /health OK:"
             curl -fsS --max-time 10 "${TUNNEL_URL}/health"; echo
-            echo "Tunnel /v1/models check:"
-            MODELS_CODE="$(curl -sS --max-time 15 -o /tmp/models-check.json -w '%{http_code}' -H "Authorization: Bearer ${PROXY_KEY_VAL}" "${TUNNEL_URL}/v1/models" || echo '000')"
-            echo "HTTP ${MODELS_CODE}"
-            if [ "$MODELS_CODE" = "200" ]; then
-              jq -r '{count: (.data | length)}' /tmp/models-check.json || true
-            fi
           else
             echo "::warning::Tunnel URL did not answer /health yet (DNS may still be propagating)."
           fi
@@ -223,12 +252,12 @@ jobs:
             fi
             if ! kill -0 "$PROXY_PID" 2>/dev/null; then
               echo "::error::zen-proxy process exited unexpectedly:"
-              tail -n 50 "$PROXY_LOG" || true
+              tail -n 50 "$RUNNER_TEMP/zen-proxy.log" || true
               exit 1
             fi
             if ! kill -0 "$CF_PID" 2>/dev/null; then
               echo "::error::cloudflared process exited unexpectedly:"
-              tail -n 50 "$CF_LOG" || true
+              tail -n 50 "$RUNNER_TEMP/cloudflared.log" || true
               exit 1
             fi
             if [ "$NOW" -ge "$NEXT_HEARTBEAT" ]; then
@@ -241,3 +270,18 @@ jobs:
             if [ "$LEFT" -lt "$SLEEP_FOR" ]; then SLEEP_FOR="$LEFT"; fi
             sleep "$SLEEP_FOR"
           done
+
+      - name: Stop zen-proxy and cloudflared
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/zen-proxy.pid"; do
+            if [ -f "$f" ]; then
+              PID="$(cat "$f" || true)"
+              if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+                kill "$PID" 2>/dev/null || true
+                wait "$PID" 2>/dev/null || true
+              fi
+              rm -f "$f"
+            fi
+          done
+          echo "Session stopped cleanly."
