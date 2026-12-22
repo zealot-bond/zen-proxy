@@ -24,7 +24,7 @@ on:
         default: ""
         type: string
       allow_quick_tunnel:
-        description: "Use a temporary trycloudflare.com URL if CLOUDFLARE_TUNNEL_TOKEN secret is not set"
+        description: "Run with only a temporary trycloudflare.com URL if no Cloudflare secret is set"
         required: false
         default: false
         type: boolean
@@ -122,8 +122,11 @@ jobs:
           INPUT_DURATION: ${{ inputs.duration_minutes }}
           INPUT_PORT: ${{ inputs.port }}
           ALLOW_QUICK: ${{ inputs.allow_quick_tunnel }}
-          CF_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
-          CF_PUBLIC_URL: ${{ vars.CLOUDFLARE_PUBLIC_URL }}
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '328378a60902fa001bc2a200d8b0e702' }}
+          CF_WORKER_NAME: ${{ vars.CLOUDFLARE_WORKER_NAME || 'zen-proxy-router' }}
+          CF_PUBLIC_URL: ${{ vars.CLOUDFLARE_PUBLIC_URL || 'https://zen.routly.bond' }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
           SECRET_PROXY_KEY: ${{ secrets.PROXY_KEY }}
         run: |
           set -euo pipefail
@@ -144,8 +147,8 @@ jobs:
             exit 1
           fi
 
-          if [ -z "${CF_TOKEN:-}" ] && [ "${ALLOW_QUICK:-false}" != "true" ]; then
-            echo "::error::Missing repository secret CLOUDFLARE_TUNNEL_TOKEN. Link your Cloudflare Tunnel token as a repo secret (or set allow_quick_tunnel=true for a temporary URL)."
+          if [ -z "${CF_API_TOKEN:-}" ] && [ -z "${CF_TUNNEL_TOKEN:-}" ] && [ "${ALLOW_QUICK:-false}" != "true" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN (Worker router) and CLOUDFLARE_TUNNEL_TOKEN (Zero Trust). Set one as a repository secret or pass allow_quick_tunnel=true."
             exit 1
           fi
 
@@ -191,14 +194,15 @@ jobs:
           fi
 
           PUBLIC_URL=""
+          TUNNEL_URL=""
           TUNNEL_MODE=""
-          if [ -n "${CF_TOKEN:-}" ]; then
+          if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
             TUNNEL_MODE="named-cloudflare-tunnel"
             env -u RUNNER_TRACKING_ID \
-              TUNNEL_TOKEN="$CF_TOKEN" \
+              TUNNEL_TOKEN="$CF_TUNNEL_TOKEN" \
               nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate run --url "http://127.0.0.1:${PORT}" </dev/null >"$CF_LOG" 2>&1 &
             CF_PID=$!
-            PUBLIC_URL="${CF_PUBLIC_URL:-<configured hostname in Cloudflare Zero Trust>}"
+            PUBLIC_URL="${CF_PUBLIC_URL}"
             sleep 4
             if ! kill -0 "$CF_PID" 2>/dev/null; then
               echo "::error::cloudflared named tunnel exited early:"
@@ -206,13 +210,12 @@ jobs:
               exit 1
             fi
           else
-            TUNNEL_MODE="quick-tunnel"
             env -u RUNNER_TRACKING_ID \
               nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" </dev/null >"$CF_LOG" 2>&1 &
             CF_PID=$!
             for i in $(seq 1 60); do
-              PUBLIC_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
-              if [ -n "$PUBLIC_URL" ]; then break; fi
+              TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+              if [ -n "$TUNNEL_URL" ]; then break; fi
               if ! kill -0 "$CF_PID" 2>/dev/null; then
                 echo "::error::cloudflared quick tunnel exited early:"
                 cat "$CF_LOG"
@@ -220,10 +223,30 @@ jobs:
               fi
               sleep 1
             done
-            if [ -z "$PUBLIC_URL" ]; then
+            if [ -z "$TUNNEL_URL" ]; then
               echo "::error::Timed out waiting for trycloudflare.com URL."
               cat "$CF_LOG"
               exit 1
+            fi
+
+            if [ -n "${CF_API_TOKEN:-}" ]; then
+              TUNNEL_MODE="cloudflare-worker-router"
+              PUBLIC_URL="${CF_PUBLIC_URL}"
+              META="$(jq -cn --arg origin "$TUNNEL_URL" '{main_module:"worker.mjs",compatibility_date:"2026-12-01",bindings:[{type:"plain_text",name:"ORIGIN_URL",text:$origin}]}')"
+              RESP="$(curl -sS --max-time 20 -X PUT \
+                "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/workers/scripts/${CF_WORKER_NAME}" \
+                -H "Authorization: Bearer ${CF_API_TOKEN}" \
+                -F "metadata=${META};type=application/json" \
+                -F "worker.mjs=@scripts/cf-worker.mjs;filename=worker.mjs;type=application/javascript+module")"
+              OK="$(echo "$RESP" | jq -r '.success // false')"
+              if [ "$OK" != "true" ]; then
+                echo "::error::Failed to update Cloudflare Worker ${CF_WORKER_NAME}: $RESP"
+                exit 1
+              fi
+              echo "Updated Worker ${CF_WORKER_NAME} -> ${TUNNEL_URL} (permanent URL: ${PUBLIC_URL})"
+            else
+              TUNNEL_MODE="quick-tunnel"
+              PUBLIC_URL="$TUNNEL_URL"
             fi
           fi
           echo "$CF_PID" > "$RUNNER_TEMP/cloudflared.pid"
@@ -232,6 +255,7 @@ jobs:
           EXPIRES_AT="$(date -u -d "+${DURATION} minutes" +%Y-%m-%dT%H:%M:%SZ)"
           jq -n \
             --arg public_url "$PUBLIC_URL" \
+            --arg tunnel_url "$TUNNEL_URL" \
             --arg tunnel_mode "$TUNNEL_MODE" \
             --arg proxy_key "$KEY_EXPORT" \
             --arg key_source "$KEY_SOURCE" \
@@ -244,6 +268,9 @@ jobs:
               strategy: "round-robin",
               tunnel_mode: $tunnel_mode,
               public_url: $public_url,
+              openai_base_url: ($public_url + "/v1"),
+              anthropic_base_url: $public_url,
+              tunnel_url: $tunnel_url,
               proxy_key: $proxy_key,
               key_source: $key_source,
               lanes: $lanes,
@@ -258,7 +285,8 @@ jobs:
 
           {
             echo "### master-lane (${TUNNEL_MODE})"
-            echo "- **Public URL:** \`${PUBLIC_URL}\`"
+            echo "- **Permanent URL (OpenAI):** \`${PUBLIC_URL}/v1\`"
+            echo "- **Permanent URL (Anthropic):** \`${PUBLIC_URL}\`"
             echo "- **Auth:** \`${KEY_SOURCE}\`"
             echo "- **Lanes:** round-robin across lane-1 and lane-2"
             echo "- **Expires at:** \`${EXPIRES_AT}\` (no auto-relaunch)"
@@ -315,7 +343,21 @@ jobs:
 
       - name: Stop master-lane
         if: always()
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '328378a60902fa001bc2a200d8b0e702' }}
+          CF_WORKER_NAME: ${{ vars.CLOUDFLARE_WORKER_NAME || 'zen-proxy-router' }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
         run: |
+          if [ -n "${CF_API_TOKEN:-}" ] && [ -z "${CF_TUNNEL_TOKEN:-}" ]; then
+            META='{"main_module":"worker.mjs","compatibility_date":"2026-12-01","bindings":[{"type":"plain_text","name":"ORIGIN_URL","text":""}]}'
+            curl -sS --max-time 15 -X PUT \
+              "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/workers/scripts/${CF_WORKER_NAME}" \
+              -H "Authorization: Bearer ${CF_API_TOKEN}" \
+              -F "metadata=${META};type=application/json" \
+              -F "worker.mjs=@scripts/cf-worker.mjs;filename=worker.mjs;type=application/javascript+module" >/dev/null 2>&1 || true
+            echo "Cleared Worker ${CF_WORKER_NAME} ORIGIN_URL."
+          fi
           for f in "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/master-lb.pid"; do
             if [ -f "$f" ]; then
               PID="$(cat "$f" || true)"
