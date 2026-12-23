@@ -142,7 +142,7 @@ jobs:
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '328378a60902fa001bc2a200d8b0e702' }}
           CF_WORKER_NAME: ${{ vars.CLOUDFLARE_WORKER_NAME || 'zen-proxy-router' }}
-          CF_PUBLIC_URL: ${{ vars.CLOUDFLARE_PUBLIC_URL || 'https://zen.routly.bond' }}
+          CF_PUBLIC_URL: ${{ vars.CLOUDFLARE_PUBLIC_URL || 'https://zen.zealot.bond' }}
           CF_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
           SECRET_PROXY_KEY: ${{ secrets.PROXY_KEY }}
         run: |
