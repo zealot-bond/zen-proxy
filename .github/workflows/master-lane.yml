@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       duration_minutes:
-        description: "How long to keep master-lane online (max 355 minutes / ~6h runner ceiling)"
+        description: "How long to keep master-lane online before it restarts (default 300 = 5 hours; max 355 minutes / ~6h runner ceiling)"
         required: false
-        default: "355"
+        default: "300"
         type: string
       sub_lane_restart_minutes:
         description: "Rotate lane-1 and lane-2 after N minutes (0 to disable; default 180 = 3 hours)"
@@ -32,6 +32,11 @@ on:
         description: "Run with only a temporary trycloudflare.com URL if no Cloudflare secret is set"
         required: false
         default: false
+        type: boolean
+      auto_restart:
+        description: "Automatically dispatch a fresh master-lane run when duration_minutes is reached"
+        required: false
+        default: true
         type: boolean
 
 concurrency:
@@ -84,7 +89,7 @@ jobs:
 
             if [ -n "$override" ]; then
               jq -cn --arg name "$lane" --arg url "$override" --arg key "${SECRET_PROXY_KEY:-}" \
-                '{lane: {name: $name, url: $url, key: $key}, run_id: ""}'
+                '{lane: {name: $name, url: $url, key: $key, expires_at: null}, run_id: ""}'
               return 0
             fi
 
@@ -102,7 +107,7 @@ jobs:
                   mkdir -p "$out_dir"
                   if gh run download "$run_id" --repo "$REPO" -n "$artifact_name" -D "$out_dir" >/dev/null 2>&1; then
                     jq -c --arg run_id "$run_id" \
-                      '{lane: {name: .lane, url: .tunnel_url, key: .proxy_key}, run_id: $run_id}' \
+                      '{lane: {name: .lane, url: .tunnel_url, key: .proxy_key, expires_at: .expires_at}, run_id: $run_id}' \
                       "$out_dir/${artifact_name}.json"
                     return 0
                   fi
@@ -132,6 +137,7 @@ jobs:
           INPUT_DURATION: ${{ inputs.duration_minutes }}
           INPUT_RESTART: ${{ inputs.sub_lane_restart_minutes }}
           INPUT_PORT: ${{ inputs.port }}
+          INPUT_AUTO_RESTART: ${{ inputs.auto_restart }}
           ALLOW_QUICK: ${{ inputs.allow_quick_tunnel }}
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '328378a60902fa001bc2a200d8b0e702' }}
@@ -142,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          DURATION="${INPUT_DURATION:-355}"
+          DURATION="${INPUT_DURATION:-300}"
           if ! [[ "$DURATION" =~ ^[0-9]+$ ]] || [ "$DURATION" -lt 1 ]; then
             echo "::error::duration_minutes must be a positive integer (1-355)."
             exit 1
@@ -150,6 +156,13 @@ jobs:
           if [ "$DURATION" -gt 355 ]; then
             echo "::warning::Clamping duration_minutes from $DURATION to 355 (fits inside GitHub's 360-minute job limit)."
             DURATION=355
+          fi
+
+          AUTO_RESTART="${INPUT_AUTO_RESTART:-true}"
+          if [ "$AUTO_RESTART" = "true" ]; then
+            AUTO_RESTART="true"
+          else
+            AUTO_RESTART="false"
           fi
 
           RESTART_MIN="${INPUT_RESTART:-180}"
@@ -280,6 +293,7 @@ jobs:
             --arg expires_at "$EXPIRES_AT" \
             --argjson duration_minutes "$DURATION" \
             --argjson sub_lane_restart_minutes "$RESTART_MIN" \
+            --argjson auto_restart "$AUTO_RESTART" \
             --argjson lanes "$(jq 'map({name, url})' "$RUNNER_TEMP/lanes.json")" \
             '{
               role: "master-lane",
@@ -296,11 +310,13 @@ jobs:
               sub_lane_restart_minutes: $sub_lane_restart_minutes,
               started_at: $started_at,
               expires_at: $expires_at,
-              auto_relaunch: false
+              auto_relaunch: $auto_restart,
+              auto_restart: $auto_restart
             }' > "$RUNNER_TEMP/master-info.json"
 
           echo "duration_minutes=${DURATION}" >> "$GITHUB_OUTPUT"
           echo "sub_lane_restart_minutes=${RESTART_MIN}" >> "$GITHUB_OUTPUT"
+          echo "auto_restart=${AUTO_RESTART}" >> "$GITHUB_OUTPUT"
           echo "public_url=${PUBLIC_URL}" >> "$GITHUB_OUTPUT"
 
           {
@@ -310,7 +326,11 @@ jobs:
             echo "- **Auth:** \`${KEY_SOURCE}\`"
             echo "- **Lanes:** round-robin across lane-1 and lane-2"
             echo "- **Sub-lane rotation:** every ${RESTART_MIN} minutes (0 = disabled)"
-            echo "- **Expires at:** \`${EXPIRES_AT}\` (master-lane does not auto-relaunch)"
+            if [ "$AUTO_RESTART" = "true" ]; then
+              echo "- **Auto-restart:** every ${DURATION} minutes (next run queued at \`${EXPIRES_AT}\`)"
+            else
+              echo "- **Auto-restart:** disabled (stops at \`${EXPIRES_AT}\`)"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload master info artifact
@@ -327,6 +347,8 @@ jobs:
           REPO: ${{ github.repository }}
           DURATION: ${{ steps.start.outputs.duration_minutes }}
           RESTART_MIN: ${{ steps.start.outputs.sub_lane_restart_minutes }}
+          AUTO_RESTART: ${{ steps.start.outputs.auto_restart }}
+          ALLOW_QUICK: ${{ inputs.allow_quick_tunnel }}
           PORT: ${{ inputs.port }}
           PUBLIC_URL: ${{ steps.start.outputs.public_url }}
           LANE_1_OVERRIDE: ${{ inputs.lane_1_url }}
@@ -338,21 +360,29 @@ jobs:
           PORT="${PORT:-8787}"
 
           rotate_sub_lanes() {
-            local left_min="$1"
+            local remain_min="$1"
             if [ -n "${LANE_1_OVERRIDE:-}" ] || [ -n "${LANE_2_OVERRIDE:-}" ]; then
               echo "[rotate] skipping rotation because manual lane URL override is set."
               return 0
             fi
-            if [ "$left_min" -lt 5 ]; then
-              echo "[rotate] skipping rotation (${left_min}m remaining)."
+            if [ "$remain_min" -lt 5 ]; then
+              echo "[rotate] skipping rotation (${remain_min}m remaining)."
               return 0
             fi
-            if [ "$left_min" -gt 350 ]; then left_min=350; fi
+
+            # When the master auto-restarts, new lanes must outlive this run and
+            # stay up until the replacement master's next rotation.
+            local lane_duration_min="$remain_min"
+            if [ "${AUTO_RESTART:-false}" = "true" ] && [ "${RESTART_MIN:-0}" -gt 0 ]; then
+              lane_duration_min=$(( remain_min + RESTART_MIN + 10 ))
+            fi
+            if [ "$lane_duration_min" -gt 350 ]; then lane_duration_min=350; fi
+            if [ "$lane_duration_min" -lt 1 ]; then lane_duration_min=1; fi
 
             local old_l1 old_l2
             old_l1="$(jq -r '.lane1 // empty' "$RUNNER_TEMP/lane-ids.json")"
             old_l2="$(jq -r '.lane2 // empty' "$RUNNER_TEMP/lane-ids.json")"
-            echo "[rotate] launching replacement lane-1 and lane-2 for ${left_min}m (old: ${old_l1:-none}, ${old_l2:-none})..."
+            echo "[rotate] launching replacement lane-1 and lane-2 for ${lane_duration_min}m (old: ${old_l1:-none}, ${old_l2:-none})..."
 
             # Dispatch fresh runs (allow queuing if concurrency group is busy by canceling old only after? No, concurrency cancel-in-progress=false blocks a 2nd run in same group!).
             # So cancel old lanes briefly after verifying? Wait: lane-1/2 concurrency groups only allow 1 active run per lane.
@@ -376,7 +406,7 @@ jobs:
                 done
               fi
 
-              gh workflow run "$workflow_file" --repo "$REPO" -f duration_minutes="$left_min" -f port=8787 -f auto_sync=false >/dev/null
+              gh workflow run "$workflow_file" --repo "$REPO" -f duration_minutes="$lane_duration_min" -f port=8787 -f auto_sync=false >/dev/null
               sleep 4
 
               local new_id=""
@@ -392,7 +422,7 @@ jobs:
                     mkdir -p "$out_dir"
                     if gh run download "$new_id" --repo "$REPO" -n "$artifact_name" -D "$out_dir" >/dev/null 2>&1; then
                       local new_lane_obj
-                      new_lane_obj="$(jq -c '{name: .lane, url: .tunnel_url, key: .proxy_key}' "$out_dir/${artifact_name}.json")"
+                      new_lane_obj="$(jq -c '{name: .lane, url: .tunnel_url, key: .proxy_key, expires_at: .expires_at}' "$out_dir/${artifact_name}.json")"
                       # Update lanes.json atomically and reload master-lb.
                       jq --arg name "$lane" --argjson obj "$new_lane_obj" \
                         'map(if .name == $name then $obj else . end)' \
@@ -422,18 +452,62 @@ jobs:
             echo "[rotate] rotation pass complete."
           }
 
+          compute_next_rotate() {
+            local now="$1"
+            if [ "${RESTART_MIN:-0}" -le 0 ]; then
+              echo 0
+              return
+            fi
+            local next=$(( now + RESTART_MIN * 60 ))
+            if [ -f "$RUNNER_TEMP/lanes.json" ]; then
+              local earliest
+              earliest="$(jq -r '[.[] | select(.expires_at != null and .expires_at != "") | .expires_at | fromdateiso8601] | min // empty' "$RUNNER_TEMP/lanes.json" 2>/dev/null || true)"
+              if [ -n "$earliest" ]; then
+                # Rotate 15 minutes before the earliest lane expires.
+                local before=$(( earliest - 900 ))
+                if [ "$before" -lt "$next" ]; then next="$before"; fi
+              fi
+            fi
+            if [ "$next" -lt $(( now + 60 )) ]; then next=$(( now + 60 )); fi
+            echo "$next"
+          }
+
+          dispatch_next_master() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if gh workflow run master-lane.yml --repo "$REPO" \
+                -f duration_minutes="$DURATION" \
+                -f sub_lane_restart_minutes="$RESTART_MIN" \
+                -f port="$PORT" \
+                -f lane_1_url="${LANE_1_OVERRIDE:-}" \
+                -f lane_2_url="${LANE_2_OVERRIDE:-}" \
+                -f allow_quick_tunnel="${ALLOW_QUICK:-false}" \
+                -f auto_restart=true >/dev/null 2>&1; then
+                echo "[restart] queued replacement master-lane run (${DURATION}m) via workflow_dispatch."
+                return 0
+              fi
+              echo "[restart] workflow_dispatch failed (attempt ${attempt}/5); retrying..." >&2
+              sleep 5
+            done
+            echo "::error::Failed to dispatch replacement master-lane run."
+            return 1
+          }
+
           START_EPOCH=$(date +%s)
           END_EPOCH=$(( START_EPOCH + DURATION * 60 ))
           NEXT_HEARTBEAT=$(( START_EPOCH + 1800 ))
-          NEXT_ROTATE=0
-          if [ "${RESTART_MIN:-0}" -gt 0 ]; then
-            NEXT_ROTATE=$(( START_EPOCH + RESTART_MIN * 60 ))
-          fi
+          NEXT_ROTATE="$(compute_next_rotate "$START_EPOCH")"
 
           while true; do
             NOW=$(date +%s)
             if [ "$NOW" -ge "$END_EPOCH" ]; then
-              echo "master-lane reached ${DURATION}-minute limit. Stopping cleanly."
+              echo "master-lane reached ${DURATION}-minute limit."
+              if [ "${AUTO_RESTART:-false}" = "true" ]; then
+                echo "[restart] auto-restart enabled — dispatching replacement master-lane run."
+                dispatch_next_master
+              else
+                echo "[restart] auto-restart disabled — stopping cleanly."
+              fi
               break
             fi
             if ! kill -0 "$LB_PID" 2>/dev/null; then
@@ -447,9 +521,9 @@ jobs:
               exit 1
             fi
             if [ "$NEXT_ROTATE" -gt 0 ] && [ "$NOW" -ge "$NEXT_ROTATE" ]; then
-              LEFT_MIN=$(( (END_EPOCH - NOW + 59) / 60 ))
-              rotate_sub_lanes "$LEFT_MIN"
-              NEXT_ROTATE=$(( $(date +%s) + RESTART_MIN * 60 ))
+              REMAIN_MIN=$(( (END_EPOCH - NOW + 59) / 60 ))
+              rotate_sub_lanes "$REMAIN_MIN" || true
+              NEXT_ROTATE="$(compute_next_rotate "$(date +%s)")"
             fi
             if [ "$NOW" -ge "$NEXT_HEARTBEAT" ]; then
               REMAINING_MIN=$(( (END_EPOCH - NOW + 59) / 60 ))
