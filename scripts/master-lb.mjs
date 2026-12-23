@@ -10,6 +10,8 @@ const PORT = Number(process.env.PORT || 8787)
 const PROXY_KEY = process.env.PROXY_KEY || ""
 const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 180_000)
 const LANES_FILE = process.env.LANES_FILE || ""
+const ROTATE_REQUEST_DIR = process.env.ROTATE_REQUEST_DIR || ""
+const USAGE_ERROR_PATTERN = /usage|free[\s._-]*tier/i
 
 function normalizeLanes(parsed) {
   if (!Array.isArray(parsed) || parsed.length === 0) {
@@ -124,6 +126,27 @@ function readRequestBody(req, maxBytes = 20 * 1024 * 1024) {
   })
 }
 
+function isUsageLimitError(status, bodyText) {
+  return status >= 400 && USAGE_ERROR_PATTERN.test(bodyText || "")
+}
+
+function readUpstreamBody(stream, maxBytes = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let total = 0
+    stream.on("data", (chunk) => {
+      total += chunk.length
+      if (total > maxBytes) {
+        stream.destroy(new Error(`upstream error body exceeded ${maxBytes} bytes`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    stream.on("end", () => resolve(Buffer.concat(chunks)))
+    stream.on("error", reject)
+  })
+}
+
 function forwardToLane(lane, method, pathWithQuery, incomingHeaders, bodyBuf) {
   return new Promise((resolve, reject) => {
     const target = new URL(pathWithQuery, lane.url + "/")
@@ -170,14 +193,51 @@ export function createBalancerServer(initialLanes) {
   let lanes = initialLanes
   let nextIdx = 0
   let totalRequests = 0
+  const quarantined = new Map() // lane name -> url that hit a usage/free-tier error
+  const rotationRequested = new Map() // lane name -> url already reported to the workflow
+
+  function clearStaleState() {
+    for (const map of [quarantined, rotationRequested]) {
+      for (const [name, url] of map) {
+        const lane = lanes.find((l) => l.name === name)
+        if (!lane || lane.url !== url) map.delete(name)
+      }
+    }
+  }
 
   function setLanes(nextLanes) {
     lanes = nextLanes
     nextIdx = 0
+    clearStaleState()
+  }
+
+  function requestLaneRotation(lane, reason) {
+    if (!ROTATE_REQUEST_DIR) return
+    if (rotationRequested.get(lane.name) === lane.url) return
+    rotationRequested.set(lane.name, lane.url)
+    try {
+      fs.mkdirSync(ROTATE_REQUEST_DIR, { recursive: true })
+      const safe = lane.name.replace(/[^a-zA-Z0-9._-]/g, "_")
+      const file = `${ROTATE_REQUEST_DIR}/${safe}.request`
+      const tmp = `${file}.${process.pid}.tmp`
+      const payload = { lane: lane.name, url: lane.url, reason, requestedAt: new Date().toISOString() }
+      fs.writeFileSync(tmp, JSON.stringify(payload) + "\n")
+      fs.renameSync(tmp, file)
+      console.log(`master-lb requested lane rotation for ${lane.name}: ${reason}`)
+    } catch (err) {
+      rotationRequested.delete(lane.name)
+      console.error(`master-lb could not request rotation for ${lane.name}: ${err.message}`)
+    }
+  }
+
+  function quarantineLane(lane, reason) {
+    quarantined.set(lane.name, lane.url)
+    requestLaneRotation(lane, reason)
   }
 
   function pickOrder() {
-    const current = lanes
+    const current = lanes.filter((l) => quarantined.get(l.name) !== l.url)
+    if (current.length === 0) return []
     const start = nextIdx % current.length
     nextIdx = (nextIdx + 1) % current.length
     const order = []
@@ -185,6 +245,25 @@ export function createBalancerServer(initialLanes) {
       order.push(current[(start + i) % current.length])
     }
     return order
+  }
+
+  function responseHeaders(upstreamRes, lane, attempt) {
+    const outHeaders = {}
+    for (const [k, v] of Object.entries(upstreamRes.headers)) {
+      if (v === undefined) continue
+      if (HOP_BY_HOP.has(k.toLowerCase())) continue
+      outHeaders[k] = v
+    }
+    outHeaders["x-zen-lane"] = lane.name
+    if (attempt > 0) outHeaders["x-zen-lane-failover"] = "true"
+    return outHeaders
+  }
+
+  function sendBufferedResponse(res, upstreamRes, status, bodyBuf, lane, attempt) {
+    const outHeaders = responseHeaders(upstreamRes, lane, attempt)
+    outHeaders["content-length"] = String(bodyBuf.length)
+    res.writeHead(status, outHeaders)
+    res.end(bodyBuf)
   }
 
   const server = http.createServer(async (req, res) => {
@@ -203,6 +282,7 @@ export function createBalancerServer(initialLanes) {
           errors: l.errors,
           lastStatus: l.lastStatus,
           lastLatencyMs: l.lastLatencyMs,
+          down: quarantined.get(l.name) === l.url,
         })),
       })
     }
@@ -220,6 +300,9 @@ export function createBalancerServer(initialLanes) {
 
     totalRequests += 1
     const order = pickOrder()
+    if (order.length === 0) {
+      return json(res, 503, { error: "no active lanes", detail: "all lanes are relaunching after usage/free-tier errors" })
+    }
     let lastError = null
 
     for (let attempt = 0; attempt < order.length; attempt++) {
@@ -241,25 +324,39 @@ export function createBalancerServer(initialLanes) {
       const status = upstreamRes.statusCode || 502
       lane.lastStatus = status
       lane.lastLatencyMs = Date.now() - t0
-
-      // Retry on the next lane only for transient gateway/connection failures.
-      if (status >= 502 && status <= 504 && attempt + 1 < order.length) {
-        lane.errors += 1
-        upstreamRes.resume()
-        lastError = `${lane.name}: HTTP ${status}`
-        continue
-      }
-
       if (status >= 500) lane.errors += 1
 
-      const outHeaders = {}
-      for (const [k, v] of Object.entries(upstreamRes.headers)) {
-        if (v === undefined) continue
-        if (HOP_BY_HOP.has(k.toLowerCase())) continue
-        outHeaders[k] = v
+      if (status >= 400) {
+        let errBuf
+        try {
+          errBuf = await readUpstreamBody(upstreamRes)
+        } catch (err) {
+          lane.errors += 1
+          lastError = `${lane.name}: ${err.message}`
+          if (attempt + 1 < order.length) continue
+          return json(res, 502, { error: "all lanes failed", detail: lastError })
+        }
+
+        if (isUsageLimitError(status, errBuf.toString("utf8"))) {
+          lane.errors += 1
+          const reason = `usage/free-tier error (HTTP ${status})`
+          lastError = `${lane.name}: ${reason}`
+          console.log(`master-lb: ${lastError}; ending ${lane.name} and requesting relaunch`)
+          quarantineLane(lane, reason)
+          if (attempt + 1 < order.length) continue
+          return sendBufferedResponse(res, upstreamRes, status, errBuf, lane, attempt)
+        }
+
+        // Retry on the next lane for transient gateway failures.
+        if (status >= 502 && status <= 504 && attempt + 1 < order.length) {
+          lastError = `${lane.name}: HTTP ${status}`
+          continue
+        }
+
+        return sendBufferedResponse(res, upstreamRes, status, errBuf, lane, attempt)
       }
-      outHeaders["x-zen-lane"] = lane.name
-      if (attempt > 0) outHeaders["x-zen-lane-failover"] = "true"
+
+      const outHeaders = responseHeaders(upstreamRes, lane, attempt)
 
       res.writeHead(status, outHeaders)
       const onClose = () => upstreamRes.destroy()

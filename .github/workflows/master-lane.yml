@@ -194,12 +194,15 @@ jobs:
 
           LB_LOG="$RUNNER_TEMP/master-lb.log"
           CF_LOG="$RUNNER_TEMP/cloudflared.log"
+          ROTATE_REQUEST_DIR="${RUNNER_TEMP}/lane-rotate-requests"
+          mkdir -p "$ROTATE_REQUEST_DIR"
 
           env -u RUNNER_TRACKING_ID \
             HOST="127.0.0.1" \
             PORT="$PORT" \
             PROXY_KEY="$PROXY_KEY_VAL" \
             LANES_FILE="$RUNNER_TEMP/lanes.json" \
+            ROTATE_REQUEST_DIR="$ROTATE_REQUEST_DIR" \
             nohup node scripts/master-lb.mjs </dev/null >"$LB_LOG" 2>&1 &
           LB_PID=$!
           echo "$LB_PID" > "$RUNNER_TEMP/master-lb.pid"
@@ -326,6 +329,7 @@ jobs:
             echo "- **Auth:** \`${KEY_SOURCE}\`"
             echo "- **Lanes:** round-robin across lane-1 and lane-2"
             echo "- **Sub-lane rotation:** every ${RESTART_MIN} minutes (0 = disabled)"
+            echo "- **Usage/free-tier failover:** a usage or free-tier error ends and relaunches that lane and retries the request on the other lane"
             if [ "$AUTO_RESTART" = "true" ]; then
               echo "- **Auto-restart:** every ${DURATION} minutes (next run queued at \`${EXPIRES_AT}\`)"
             else
@@ -357,7 +361,79 @@ jobs:
           set -euo pipefail
           LB_PID="$(cat "$RUNNER_TEMP/master-lb.pid")"
           CF_PID="$(cat "$RUNNER_TEMP/cloudflared.pid")"
+          ROTATE_REQUEST_DIR="$RUNNER_TEMP/lane-rotate-requests"
           PORT="${PORT:-8787}"
+
+          lane_duration_for_remain() {
+            local remain_min="$1"
+            local lane_duration_min="$remain_min"
+            # When the master auto-restarts, new lanes must outlive this run and
+            # stay up until the replacement master's next rotation.
+            if [ "${AUTO_RESTART:-false}" = "true" ] && [ "${RESTART_MIN:-0}" -gt 0 ]; then
+              lane_duration_min=$(( remain_min + RESTART_MIN + 10 ))
+            fi
+            if [ "$lane_duration_min" -gt 350 ]; then lane_duration_min=350; fi
+            if [ "$lane_duration_min" -lt 1 ]; then lane_duration_min=1; fi
+            echo "$lane_duration_min"
+          }
+
+          rotate_one() {
+            local lane="$1"
+            local old_id="$2"
+            local lane_duration_min="$3"
+            local workflow_file="${lane}.yml"
+            local artifact_name="${lane}-info"
+            local out_dir="$RUNNER_TEMP/${lane}-rot"
+
+            if [ -n "$old_id" ]; then
+              gh run cancel "$old_id" --repo "$REPO" >/dev/null 2>&1 || true
+              for i in $(seq 1 20); do
+                local st
+                st="$(gh run view "$old_id" --repo "$REPO" --json status --jq '.status' 2>/dev/null || echo 'completed')"
+                if [ "$st" = "completed" ]; then break; fi
+                sleep 3
+              done
+            fi
+
+            gh workflow run "$workflow_file" --repo "$REPO" -f duration_minutes="$lane_duration_min" -f port=8787 -f auto_sync=false >/dev/null
+            sleep 4
+
+            local new_id=""
+            for i in $(seq 1 30); do
+              new_id="$(gh api "repos/${REPO}/actions/workflows/${workflow_file}/runs?per_page=1" \
+                --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)"
+              if [ -n "$new_id" ] && [ "$new_id" != "$old_id" ]; then
+                local art_count
+                art_count="$(gh api "repos/${REPO}/actions/runs/${new_id}/artifacts" \
+                  --jq "[.artifacts[] | select(.name == \"${artifact_name}\")] | length" 2>/dev/null || echo 0)"
+                if [ "${art_count:-0}" -ge 1 ]; then
+                  rm -rf "$out_dir"
+                  mkdir -p "$out_dir"
+                  if gh run download "$new_id" --repo "$REPO" -n "$artifact_name" -D "$out_dir" >/dev/null 2>&1; then
+                    local new_lane_obj
+                    new_lane_obj="$(jq -c '{name: .lane, url: .tunnel_url, key: .proxy_key, expires_at: .expires_at}' "$out_dir/${artifact_name}.json")"
+                    # Update lanes.json atomically and reload master-lb.
+                    jq --arg name "$lane" --argjson obj "$new_lane_obj" \
+                      'map(if .name == $name then $obj else . end)' \
+                      "$RUNNER_TEMP/lanes.json" > "$RUNNER_TEMP/lanes.json.tmp"
+                    mv "$RUNNER_TEMP/lanes.json.tmp" "$RUNNER_TEMP/lanes.json"
+                    kill -HUP "$LB_PID" 2>/dev/null || true
+
+                    local id_key="lane1"
+                    if [ "$lane" = "lane-2" ]; then id_key="lane2"; fi
+                    jq --arg k "$id_key" --arg v "$new_id" '.[$k] = $v' \
+                      "$RUNNER_TEMP/lane-ids.json" > "$RUNNER_TEMP/lane-ids.json.tmp"
+                    mv "$RUNNER_TEMP/lane-ids.json.tmp" "$RUNNER_TEMP/lane-ids.json"
+                    echo "[rotate] ${lane} swapped to run ${new_id}: $(echo "$new_lane_obj" | jq -r '.url')"
+                    return 0
+                  fi
+                fi
+              fi
+              sleep 8
+            done
+            echo "::warning::[rotate] timed out waiting for new ${lane} artifact."
+            return 1
+          }
 
           rotate_sub_lanes() {
             local remain_min="$1"
@@ -370,86 +446,59 @@ jobs:
               return 0
             fi
 
-            # When the master auto-restarts, new lanes must outlive this run and
-            # stay up until the replacement master's next rotation.
-            local lane_duration_min="$remain_min"
-            if [ "${AUTO_RESTART:-false}" = "true" ] && [ "${RESTART_MIN:-0}" -gt 0 ]; then
-              lane_duration_min=$(( remain_min + RESTART_MIN + 10 ))
-            fi
-            if [ "$lane_duration_min" -gt 350 ]; then lane_duration_min=350; fi
-            if [ "$lane_duration_min" -lt 1 ]; then lane_duration_min=1; fi
+            local lane_duration_min
+            lane_duration_min="$(lane_duration_for_remain "$remain_min")"
 
             local old_l1 old_l2
             old_l1="$(jq -r '.lane1 // empty' "$RUNNER_TEMP/lane-ids.json")"
             old_l2="$(jq -r '.lane2 // empty' "$RUNNER_TEMP/lane-ids.json")"
             echo "[rotate] launching replacement lane-1 and lane-2 for ${lane_duration_min}m (old: ${old_l1:-none}, ${old_l2:-none})..."
 
-            # Dispatch fresh runs (allow queuing if concurrency group is busy by canceling old only after? No, concurrency cancel-in-progress=false blocks a 2nd run in same group!).
-            # So cancel old lanes briefly after verifying? Wait: lane-1/2 concurrency groups only allow 1 active run per lane.
-            # Swap strategy: cancel old lane-1 first only when restarting, or launch sequentially:
-            # 1) Rotate lane-1 while lane-2 serves all traffic (zero downtime via master-lb failover)
-            # 2) Rotate lane-2 while new lane-1 serves all traffic (zero downtime)
-            rotate_one() {
-              local lane="$1"
-              local old_id="$2"
-              local workflow_file="${lane}.yml"
-              local artifact_name="${lane}-info"
-              local out_dir="$RUNNER_TEMP/${lane}-rot"
-
-              if [ -n "$old_id" ]; then
-                gh run cancel "$old_id" --repo "$REPO" >/dev/null 2>&1 || true
-                for i in $(seq 1 20); do
-                  local st
-                  st="$(gh run view "$old_id" --repo "$REPO" --json status --jq '.status' 2>/dev/null || echo 'completed')"
-                  if [ "$st" = "completed" ]; then break; fi
-                  sleep 3
-                done
-              fi
-
-              gh workflow run "$workflow_file" --repo "$REPO" -f duration_minutes="$lane_duration_min" -f port=8787 -f auto_sync=false >/dev/null
-              sleep 4
-
-              local new_id=""
-              for i in $(seq 1 30); do
-                new_id="$(gh api "repos/${REPO}/actions/workflows/${workflow_file}/runs?per_page=1" \
-                  --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)"
-                if [ -n "$new_id" ] && [ "$new_id" != "$old_id" ]; then
-                  local art_count
-                  art_count="$(gh api "repos/${REPO}/actions/runs/${new_id}/artifacts" \
-                    --jq "[.artifacts[] | select(.name == \"${artifact_name}\")] | length" 2>/dev/null || echo 0)"
-                  if [ "${art_count:-0}" -ge 1 ]; then
-                    rm -rf "$out_dir"
-                    mkdir -p "$out_dir"
-                    if gh run download "$new_id" --repo "$REPO" -n "$artifact_name" -D "$out_dir" >/dev/null 2>&1; then
-                      local new_lane_obj
-                      new_lane_obj="$(jq -c '{name: .lane, url: .tunnel_url, key: .proxy_key, expires_at: .expires_at}' "$out_dir/${artifact_name}.json")"
-                      # Update lanes.json atomically and reload master-lb.
-                      jq --arg name "$lane" --argjson obj "$new_lane_obj" \
-                        'map(if .name == $name then $obj else . end)' \
-                        "$RUNNER_TEMP/lanes.json" > "$RUNNER_TEMP/lanes.json.tmp"
-                      mv "$RUNNER_TEMP/lanes.json.tmp" "$RUNNER_TEMP/lanes.json"
-                      kill -HUP "$LB_PID" 2>/dev/null || true
-
-                      local id_key="lane1"
-                      if [ "$lane" = "lane-2" ]; then id_key="lane2"; fi
-                      jq --arg k "$id_key" --arg v "$new_id" '.[$k] = $v' \
-                        "$RUNNER_TEMP/lane-ids.json" > "$RUNNER_TEMP/lane-ids.json.tmp"
-                      mv "$RUNNER_TEMP/lane-ids.json.tmp" "$RUNNER_TEMP/lane-ids.json"
-                      echo "[rotate] ${lane} swapped to run ${new_id}: $(echo "$new_lane_obj" | jq -r '.url')"
-                      return 0
-                    fi
-                  fi
-                fi
-                sleep 8
-              done
-              echo "::warning::[rotate] timed out waiting for new ${lane} artifact."
-              return 1
-            }
-
-            rotate_one "lane-1" "$old_l1" || true
+            # Swap one lane at a time so the other lane keeps serving traffic.
+            rotate_one "lane-1" "$old_l1" "$lane_duration_min" || true
             sleep 3
-            rotate_one "lane-2" "$old_l2" || true
+            rotate_one "lane-2" "$old_l2" "$lane_duration_min" || true
             echo "[rotate] rotation pass complete."
+          }
+
+          process_rotate_requests() {
+            [ -d "$ROTATE_REQUEST_DIR" ] || return 0
+            local processed=0
+            local req lane old_id remain_min lane_duration_min req_url cur_url
+            for req in "$ROTATE_REQUEST_DIR"/*.request; do
+              [ -e "$req" ] || continue
+              lane="$(basename "$req" .request)"
+              case "$lane" in
+                lane-1|lane-2) ;;
+                *) rm -f "$req"; continue ;;
+              esac
+              if [ -n "${LANE_1_OVERRIDE:-}" ] || [ -n "${LANE_2_OVERRIDE:-}" ]; then
+                echo "[rotate] ignoring on-demand request for ${lane} because manual lane URL override is set."
+                rm -f "$req"
+                continue
+              fi
+              req_url="$(jq -r '.url // empty' "$req" 2>/dev/null || true)"
+              cur_url="$(jq -r --arg k "$lane" '.[] | select(.name == $k) | .url // empty' "$RUNNER_TEMP/lanes.json" 2>/dev/null || true)"
+              if [ -n "$req_url" ] && [ -n "$cur_url" ] && [ "$req_url" != "$cur_url" ]; then
+                echo "[rotate] dropping stale on-demand request for ${lane} (lane already relaunched)."
+                rm -f "$req"
+                continue
+              fi
+              remain_min=$(( (END_EPOCH - $(date +%s) + 59) / 60 ))
+              lane_duration_min="$(lane_duration_for_remain "$remain_min")"
+              old_id="$(jq -r --arg k "$lane" 'if $k == "lane-1" then (.lane1 // empty) else (.lane2 // empty) end' "$RUNNER_TEMP/lane-ids.json")"
+              echo "[rotate] usage/free-tier failover requested relaunch of ${lane} (old run: ${old_id:-none}, new duration: ${lane_duration_min}m)."
+              if rotate_one "$lane" "$old_id" "$lane_duration_min"; then
+                rm -f "$req"
+                processed=1
+              else
+                echo "::warning::[rotate] on-demand relaunch of ${lane} failed; will retry."
+                sleep 10
+              fi
+            done
+            if [ "$processed" -eq 1 ]; then
+              NEXT_ROTATE="$(compute_next_rotate "$(date +%s)")"
+            fi
           }
 
           compute_next_rotate() {
@@ -520,6 +569,8 @@ jobs:
               tail -n 50 "$RUNNER_TEMP/cloudflared.log" || true
               exit 1
             fi
+            process_rotate_requests || true
+            NOW=$(date +%s)
             if [ "$NEXT_ROTATE" -gt 0 ] && [ "$NOW" -ge "$NEXT_ROTATE" ]; then
               REMAIN_MIN=$(( (END_EPOCH - NOW + 59) / 60 ))
               rotate_sub_lanes "$REMAIN_MIN" || true
@@ -531,7 +582,7 @@ jobs:
               echo "[heartbeat] master-lane alive — ~${REMAINING_MIN}m remaining (${PUBLIC_URL}) stats=${STATS}"
               NEXT_HEARTBEAT=$(( NOW + 1800 ))
             fi
-            SLEEP_FOR=30
+            SLEEP_FOR=5
             LEFT=$(( END_EPOCH - NOW ))
             if [ "$LEFT" -lt "$SLEEP_FOR" ]; then SLEEP_FOR="$LEFT"; fi
             sleep "$SLEEP_FOR"
