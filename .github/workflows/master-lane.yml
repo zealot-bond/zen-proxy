@@ -1,5 +1,8 @@
 name: master-lane
 
+env:
+  LANE_NAMES: "lane-1 lane-2 lane-3 lane-4 lane-5 lane-6"
+
 on:
   workflow_dispatch:
     inputs:
@@ -70,7 +73,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/cloudflared"
           "$RUNNER_TEMP/cloudflared" --version
 
-      - name: Discover running lane-1 and lane-2 endpoints
+      - name: Discover running lane endpoints
         id: discover
         env:
           GH_TOKEN: ${{ github.token }}
@@ -120,10 +123,18 @@ jobs:
             return 1
           }
 
-          L1_RES="$(discover_lane "lane-1" "$LANE_1_OVERRIDE")"
-          L2_RES="$(discover_lane "lane-2" "$LANE_2_OVERRIDE")"
-          LANES_JSON="$(jq -cn --argjson a "$L1_RES" --argjson b "$L2_RES" '[$a.lane, $b.lane]')"
-          IDS_JSON="$(jq -cn --argjson a "$L1_RES" --argjson b "$L2_RES" '{lane1: $a.run_id, lane2: $b.run_id}')"
+          LANES_JSON="[]"
+          IDS_JSON="{}"
+          for lane in $LANE_NAMES; do
+            override=""
+            case "$lane" in
+              lane-1) override="${LANE_1_OVERRIDE:-}" ;;
+              lane-2) override="${LANE_2_OVERRIDE:-}" ;;
+            esac
+            RES="$(discover_lane "$lane" "$override")"
+            LANES_JSON="$(jq -cn --argjson arr "$LANES_JSON" --argjson x "$RES" '$arr + [$x.lane]')"
+            IDS_JSON="$(jq -cn --argjson obj "$IDS_JSON" --arg k "$lane" --arg v "$RES.run_id" '$obj + {($k): $v}')"
+          done
 
           echo "$LANES_JSON" > "$RUNNER_TEMP/lanes.json"
           echo "$IDS_JSON" > "$RUNNER_TEMP/lane-ids.json"
@@ -419,9 +430,7 @@ jobs:
                     mv "$RUNNER_TEMP/lanes.json.tmp" "$RUNNER_TEMP/lanes.json"
                     kill -HUP "$LB_PID" 2>/dev/null || true
 
-                    local id_key="lane1"
-                    if [ "$lane" = "lane-2" ]; then id_key="lane2"; fi
-                    jq --arg k "$id_key" --arg v "$new_id" '.[$k] = $v' \
+                    jq --arg k "$lane" --arg v "$new_id" '.[$k] = $v' \
                       "$RUNNER_TEMP/lane-ids.json" > "$RUNNER_TEMP/lane-ids.json.tmp"
                     mv "$RUNNER_TEMP/lane-ids.json.tmp" "$RUNNER_TEMP/lane-ids.json"
                     echo "[rotate] ${lane} swapped to run ${new_id}: $(echo "$new_lane_obj" | jq -r '.url')"
@@ -446,18 +455,16 @@ jobs:
               return 0
             fi
 
-            local lane_duration_min
+            local lane_duration_min lane old_id
             lane_duration_min="$(lane_duration_for_remain "$remain_min")"
+            echo "[rotate] launching replacement lanes for ${lane_duration_min}m (old: $(jq -c . "$RUNNER_TEMP/lane-ids.json" 2>/dev/null || echo '{}'))..."
 
-            local old_l1 old_l2
-            old_l1="$(jq -r '.lane1 // empty' "$RUNNER_TEMP/lane-ids.json")"
-            old_l2="$(jq -r '.lane2 // empty' "$RUNNER_TEMP/lane-ids.json")"
-            echo "[rotate] launching replacement lane-1 and lane-2 for ${lane_duration_min}m (old: ${old_l1:-none}, ${old_l2:-none})..."
-
-            # Swap one lane at a time so the other lane keeps serving traffic.
-            rotate_one "lane-1" "$old_l1" "$lane_duration_min" || true
-            sleep 3
-            rotate_one "lane-2" "$old_l2" "$lane_duration_min" || true
+            # Swap one lane at a time so the other lanes keep serving traffic.
+            for lane in $LANE_NAMES; do
+              old_id="$(jq -r --arg k "$lane" '.[$k] // empty' "$RUNNER_TEMP/lane-ids.json" 2>/dev/null || true)"
+              rotate_one "$lane" "$old_id" "$lane_duration_min" || true
+              sleep 3
+            done
             echo "[rotate] rotation pass complete."
           }
 
@@ -468,8 +475,8 @@ jobs:
             for req in "$ROTATE_REQUEST_DIR"/*.request; do
               [ -e "$req" ] || continue
               lane="$(basename "$req" .request)"
-              case "$lane" in
-                lane-1|lane-2) ;;
+              case " $LANE_NAMES " in
+                *" $lane "*) ;;
                 *) rm -f "$req"; continue ;;
               esac
               if [ -n "${LANE_1_OVERRIDE:-}" ] || [ -n "${LANE_2_OVERRIDE:-}" ]; then
@@ -486,7 +493,7 @@ jobs:
               fi
               remain_min=$(( (END_EPOCH - $(date +%s) + 59) / 60 ))
               lane_duration_min="$(lane_duration_for_remain "$remain_min")"
-              old_id="$(jq -r --arg k "$lane" 'if $k == "lane-1" then (.lane1 // empty) else (.lane2 // empty) end' "$RUNNER_TEMP/lane-ids.json")"
+              old_id="$(jq -r --arg k "$lane" '.[$k] // empty' "$RUNNER_TEMP/lane-ids.json")"
               echo "[rotate] usage/free-tier failover requested relaunch of ${lane} (old run: ${old_id:-none}, new duration: ${lane_duration_min}m)."
               if rotate_one "$lane" "$old_id" "$lane_duration_min"; then
                 rm -f "$req"
