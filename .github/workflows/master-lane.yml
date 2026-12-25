@@ -132,8 +132,9 @@ jobs:
               lane-2) override="${LANE_2_OVERRIDE:-}" ;;
             esac
             RES="$(discover_lane "$lane" "$override")"
+            LANE_RUN_ID="$(jq -r '.run_id // empty' <<<"$RES")"
             LANES_JSON="$(jq -cn --argjson arr "$LANES_JSON" --argjson x "$RES" '$arr + [$x.lane]')"
-            IDS_JSON="$(jq -cn --argjson obj "$IDS_JSON" --arg k "$lane" --arg v "$RES.run_id" '$obj + {($k): $v}')"
+            IDS_JSON="$(jq -cn --argjson obj "$IDS_JSON" --arg k "$lane" --arg v "$LANE_RUN_ID" '$obj + {($k): $v}')"
           done
 
           echo "$LANES_JSON" > "$RUNNER_TEMP/lanes.json"
@@ -396,13 +397,27 @@ jobs:
             local artifact_name="${lane}-info"
             local out_dir="$RUNNER_TEMP/${lane}-rot"
 
+            # Cancel every non-completed run for this lane (including stale queued
+            # runs from an earlier failed rotation) so the replacement can start
+            # immediately instead of waiting behind its concurrency group.
+            local active_ids id remaining
+            active_ids="$(gh api "repos/${REPO}/actions/workflows/${workflow_file}/runs?per_page=30" \
+              --jq '.workflow_runs[] | select(.status != "completed") | .id' 2>/dev/null || true)"
             if [ -n "$old_id" ]; then
-              gh run cancel "$old_id" --repo "$REPO" >/dev/null 2>&1 || true
-              for i in $(seq 1 20); do
-                local st
-                st="$(gh run view "$old_id" --repo "$REPO" --json status --jq '.status' 2>/dev/null || echo 'completed')"
-                if [ "$st" = "completed" ]; then break; fi
-                sleep 3
+              case " $active_ids " in
+                *" $old_id "*) ;;
+                *) active_ids="$old_id $active_ids" ;;
+              esac
+            fi
+            for id in $active_ids; do
+              gh run cancel "$id" --repo "$REPO" >/dev/null 2>&1 || true
+            done
+            if [ -n "$active_ids" ]; then
+              for i in $(seq 1 30); do
+                remaining="$(gh api "repos/${REPO}/actions/workflows/${workflow_file}/runs?per_page=30" \
+                  --jq '[.workflow_runs[] | select(.status != "completed")] | length' 2>/dev/null || echo 0)"
+                if [ "${remaining:-0}" -eq 0 ]; then break; fi
+                sleep 2
               done
             fi
 
@@ -474,6 +489,10 @@ jobs:
             local req lane old_id remain_min lane_duration_min req_url cur_url
             for req in "$ROTATE_REQUEST_DIR"/*.request; do
               [ -e "$req" ] || continue
+              if [ "$(date +%s)" -ge "$END_EPOCH" ]; then
+                echo "[rotate] master duration reached; leaving remaining requests for the replacement."
+                break
+              fi
               lane="$(basename "$req" .request)"
               case " $LANE_NAMES " in
                 *" $lane "*) ;;
@@ -528,27 +547,6 @@ jobs:
             echo "$next"
           }
 
-          dispatch_next_master() {
-            local attempt
-            for attempt in 1 2 3 4 5; do
-              if gh workflow run master-lane.yml --repo "$REPO" \
-                -f duration_minutes="$DURATION" \
-                -f sub_lane_restart_minutes="$RESTART_MIN" \
-                -f port="$PORT" \
-                -f lane_1_url="${LANE_1_OVERRIDE:-}" \
-                -f lane_2_url="${LANE_2_OVERRIDE:-}" \
-                -f allow_quick_tunnel="${ALLOW_QUICK:-false}" \
-                -f auto_restart=true >/dev/null 2>&1; then
-                echo "[restart] queued replacement master-lane run (${DURATION}m) via workflow_dispatch."
-                return 0
-              fi
-              echo "[restart] workflow_dispatch failed (attempt ${attempt}/5); retrying..." >&2
-              sleep 5
-            done
-            echo "::error::Failed to dispatch replacement master-lane run."
-            return 1
-          }
-
           START_EPOCH=$(date +%s)
           END_EPOCH=$(( START_EPOCH + DURATION * 60 ))
           NEXT_HEARTBEAT=$(( START_EPOCH + 1800 ))
@@ -558,12 +556,7 @@ jobs:
             NOW=$(date +%s)
             if [ "$NOW" -ge "$END_EPOCH" ]; then
               echo "master-lane reached ${DURATION}-minute limit."
-              if [ "${AUTO_RESTART:-false}" = "true" ]; then
-                echo "[restart] auto-restart enabled — dispatching replacement master-lane run."
-                dispatch_next_master
-              else
-                echo "[restart] auto-restart disabled — stopping cleanly."
-              fi
+              echo "[restart] hold loop finished; auto-restart step will dispatch replacement if enabled."
               break
             fi
             if ! kill -0 "$LB_PID" 2>/dev/null; then
@@ -576,9 +569,13 @@ jobs:
               tail -n 50 "$RUNNER_TEMP/cloudflared.log" || true
               exit 1
             fi
-            process_rotate_requests || true
+            LEFT=$(( END_EPOCH - NOW ))
+            if [ "$LEFT" -gt 120 ]; then
+              process_rotate_requests || true
+            fi
             NOW=$(date +%s)
-            if [ "$NEXT_ROTATE" -gt 0 ] && [ "$NOW" -ge "$NEXT_ROTATE" ]; then
+            LEFT=$(( END_EPOCH - NOW ))
+            if [ "$LEFT" -gt 600 ] && [ "$NEXT_ROTATE" -gt 0 ] && [ "$NOW" -ge "$NEXT_ROTATE" ]; then
               REMAIN_MIN=$(( (END_EPOCH - NOW + 59) / 60 ))
               rotate_sub_lanes "$REMAIN_MIN" || true
               NEXT_ROTATE="$(compute_next_rotate "$(date +%s)")"
@@ -589,8 +586,12 @@ jobs:
               echo "[heartbeat] master-lane alive — ~${REMAINING_MIN}m remaining (${PUBLIC_URL}) stats=${STATS}"
               NEXT_HEARTBEAT=$(( NOW + 1800 ))
             fi
-            SLEEP_FOR=5
+            NOW=$(date +%s)
             LEFT=$(( END_EPOCH - NOW ))
+            if [ "$LEFT" -le 0 ]; then
+              continue
+            fi
+            SLEEP_FOR=5
             if [ "$LEFT" -lt "$SLEEP_FOR" ]; then SLEEP_FOR="$LEFT"; fi
             sleep "$SLEEP_FOR"
           done
@@ -623,3 +624,38 @@ jobs:
             fi
           done
           echo "master-lane stopped cleanly."
+
+      - name: Auto-restart master-lane
+        if: ${{ always() && !cancelled() && steps.start.outputs.auto_restart == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DURATION: ${{ steps.start.outputs.duration_minutes }}
+          RESTART_MIN: ${{ steps.start.outputs.sub_lane_restart_minutes }}
+          PORT: ${{ inputs.port }}
+          ALLOW_QUICK: ${{ inputs.allow_quick_tunnel }}
+          LANE_1_OVERRIDE: ${{ inputs.lane_1_url }}
+          LANE_2_OVERRIDE: ${{ inputs.lane_2_url }}
+        run: |
+          set -euo pipefail
+          queued=0
+          for attempt in 1 2 3 4 5; do
+            if gh workflow run master-lane.yml --repo "$REPO" \
+              -f duration_minutes="${DURATION:-300}" \
+              -f sub_lane_restart_minutes="${RESTART_MIN:-180}" \
+              -f port="${PORT:-8787}" \
+              -f lane_1_url="${LANE_1_OVERRIDE:-}" \
+              -f lane_2_url="${LANE_2_OVERRIDE:-}" \
+              -f allow_quick_tunnel="${ALLOW_QUICK:-false}" \
+              -f auto_restart=true >/dev/null 2>&1; then
+              echo "[restart] queued replacement master-lane run via workflow_dispatch."
+              queued=1
+              break
+            fi
+            echo "[restart] workflow_dispatch failed (attempt ${attempt}/5); retrying..." >&2
+            sleep 5
+          done
+          if [ "$queued" -ne 1 ]; then
+            echo "::error::Failed to dispatch replacement master-lane run."
+            exit 1
+          fi
