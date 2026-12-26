@@ -135,7 +135,7 @@ jobs:
 
           TUNNEL_URL=""
           for i in $(seq 1 60); do
-            TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+            TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
             if [ -n "$TUNNEL_URL" ]; then
               break
             fi

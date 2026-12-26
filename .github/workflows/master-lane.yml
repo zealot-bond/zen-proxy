@@ -52,7 +52,7 @@ permissions:
 
 jobs:
   master:
-    name: master-lane (round-robin LB over lane-1 & lane-2)
+    name: master-lane (round-robin LB over lane pool)
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -89,6 +89,8 @@ jobs:
             local override="$2"
             local workflow_file="${lane}.yml"
             local artifact_name="${lane}-info"
+            local out_dir="$RUNNER_TEMP/${lane}-art"
+            local lane_launch_duration="${LANE_LAUNCH_DURATION:-350}"
 
             if [ -n "$override" ]; then
               jq -cn --arg name "$lane" --arg url "$override" --arg key "${SECRET_PROXY_KEY:-}" \
@@ -96,8 +98,7 @@ jobs:
               return 0
             fi
 
-            local out_dir="$RUNNER_TEMP/${lane}-art"
-            for i in $(seq 1 36); do
+            for i in $(seq 1 24); do
               local run_id
               run_id="$(gh api "repos/${REPO}/actions/workflows/${workflow_file}/runs?status=in_progress&per_page=1" \
                 --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)"
@@ -116,10 +117,36 @@ jobs:
                   fi
                 fi
               fi
-              echo "Waiting for ${lane} (${i}/36)..." >&2
-              sleep 10
+
+              # If no healthy lane endpoint appears, clear stale runs and launch a fresh lane.
+              if [ "$i" -eq 6 ] || [ "$i" -eq 15 ]; then
+                echo "No ready ${lane} endpoint after ${i} checks; relaunching ${lane}..." >&2
+                local active_ids id still
+                active_ids="$(gh api "repos/${REPO}/actions/workflows/${workflow_file}/runs?per_page=30" \
+                  --jq '.workflow_runs[] | select(.status != "completed") | .id' 2>/dev/null || true)"
+                for id in $active_ids; do
+                  gh run cancel "$id" --repo "$REPO" >/dev/null 2>&1 || true
+                done
+                if [ -n "$active_ids" ]; then
+                  for j in $(seq 1 15); do
+                    still="$(gh api "repos/${REPO}/actions/workflows/${workflow_file}/runs?per_page=30" \
+                      --jq '[.workflow_runs[] | select(.status != "completed")] | length' 2>/dev/null || echo 0)"
+                    if [ "${still:-0}" -eq 0 ]; then break; fi
+                    sleep 2
+                  done
+                fi
+                if gh workflow run "$workflow_file" --repo "$REPO" \
+                  -f duration_minutes="$lane_launch_duration" -f port=8787 -f auto_sync=false >/dev/null 2>&1; then
+                  echo "Launched replacement ${lane} run; waiting for artifact..." >&2
+                else
+                  echo "::warning::Failed to dispatch replacement ${lane} run." >&2
+                fi
+              fi
+
+              echo "Waiting for ${lane} (${i}/24)..." >&2
+              sleep 8
             done
-            echo "::error::Could not discover an active ${lane} run with artifact ${artifact_name}." >&2
+            echo "::warning::Could not discover or launch a healthy ${lane} run with artifact ${artifact_name}." >&2
             return 1
           }
 
@@ -131,11 +158,18 @@ jobs:
               lane-1) override="${LANE_1_OVERRIDE:-}" ;;
               lane-2) override="${LANE_2_OVERRIDE:-}" ;;
             esac
-            RES="$(discover_lane "$lane" "$override")"
-            LANE_RUN_ID="$(jq -r '.run_id // empty' <<<"$RES")"
-            LANES_JSON="$(jq -cn --argjson arr "$LANES_JSON" --argjson x "$RES" '$arr + [$x.lane]')"
-            IDS_JSON="$(jq -cn --argjson obj "$IDS_JSON" --arg k "$lane" --arg v "$LANE_RUN_ID" '$obj + {($k): $v}')"
+            if RES="$(discover_lane "$lane" "$override")"; then
+              LANE_RUN_ID="$(jq -r '.run_id // empty' <<<"$RES")"
+              LANES_JSON="$(jq -cn --argjson arr "$LANES_JSON" --argjson x "$RES" '$arr + [$x.lane]')"
+              IDS_JSON="$(jq -cn --argjson obj "$IDS_JSON" --arg k "$lane" --arg v "$LANE_RUN_ID" '$obj + {($k): $v}')"
+            else
+              echo "::warning::Skipping ${lane}; no active endpoint could be discovered or launched." >&2
+            fi
           done
+          if [ "$(jq 'length' <<<"$LANES_JSON")" -eq 0 ]; then
+            echo "::error::No active lanes were discovered or could be launched." >&2
+            exit 1
+          fi
 
           echo "$LANES_JSON" > "$RUNNER_TEMP/lanes.json"
           echo "$IDS_JSON" > "$RUNNER_TEMP/lane-ids.json"
@@ -259,7 +293,7 @@ jobs:
               nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" </dev/null >"$CF_LOG" 2>&1 &
             CF_PID=$!
             for i in $(seq 1 60); do
-              TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+              TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
               if [ -n "$TUNNEL_URL" ]; then break; fi
               if ! kill -0 "$CF_PID" 2>/dev/null; then
                 echo "::error::cloudflared quick tunnel exited early:"
@@ -339,7 +373,7 @@ jobs:
             echo "- **Permanent URL (OpenAI):** \`${PUBLIC_URL}/v1\`"
             echo "- **Permanent URL (Anthropic):** \`${PUBLIC_URL}\`"
             echo "- **Auth:** \`${KEY_SOURCE}\`"
-            echo "- **Lanes:** round-robin across lane-1 and lane-2"
+            echo "- **Lanes:** round-robin across lane-1..lane-6"
             echo "- **Sub-lane rotation:** every ${RESTART_MIN} minutes (0 = disabled)"
             echo "- **Usage/free-tier failover:** a usage or free-tier error ends and relaunches that lane and retries the request on the other lane"
             if [ "$AUTO_RESTART" = "true" ]; then
@@ -361,8 +395,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          DURATION: ${{ steps.start.outputs.duration_minutes }}
-          RESTART_MIN: ${{ steps.start.outputs.sub_lane_restart_minutes }}
+          DURATION: ${{ steps.start.outputs.duration_minutes || inputs.duration_minutes || '300' }}
+          RESTART_MIN: ${{ steps.start.outputs.sub_lane_restart_minutes || inputs.sub_lane_restart_minutes || '180' }}
           AUTO_RESTART: ${{ steps.start.outputs.auto_restart }}
           ALLOW_QUICK: ${{ inputs.allow_quick_tunnel }}
           PORT: ${{ inputs.port }}
@@ -440,7 +474,7 @@ jobs:
                     new_lane_obj="$(jq -c '{name: .lane, url: .tunnel_url, key: .proxy_key, expires_at: .expires_at}' "$out_dir/${artifact_name}.json")"
                     # Update lanes.json atomically and reload master-lb.
                     jq --arg name "$lane" --argjson obj "$new_lane_obj" \
-                      'map(if .name == $name then $obj else . end)' \
+                      'if any(.name == $name) then map(if .name == $name then $obj else . end) else . + [$obj] end' \
                       "$RUNNER_TEMP/lanes.json" > "$RUNNER_TEMP/lanes.json.tmp"
                     mv "$RUNNER_TEMP/lanes.json.tmp" "$RUNNER_TEMP/lanes.json"
                     kill -HUP "$LB_PID" 2>/dev/null || true
@@ -626,12 +660,12 @@ jobs:
           echo "master-lane stopped cleanly."
 
       - name: Auto-restart master-lane
-        if: ${{ always() && !cancelled() && steps.start.outputs.auto_restart == 'true' }}
+        if: ${{ always() && !cancelled() && (inputs.auto_restart == true || inputs.auto_restart == 'true' || steps.start.outputs.auto_restart == 'true') }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          DURATION: ${{ steps.start.outputs.duration_minutes }}
-          RESTART_MIN: ${{ steps.start.outputs.sub_lane_restart_minutes }}
+          DURATION: ${{ steps.start.outputs.duration_minutes || inputs.duration_minutes || '300' }}
+          RESTART_MIN: ${{ steps.start.outputs.sub_lane_restart_minutes || inputs.sub_lane_restart_minutes || '180' }}
           PORT: ${{ inputs.port }}
           ALLOW_QUICK: ${{ inputs.allow_quick_tunnel }}
           LANE_1_OVERRIDE: ${{ inputs.lane_1_url }}

@@ -317,6 +317,9 @@ export function createBalancerServer(initialLanes) {
         lane.lastStatus = 0
         lane.lastLatencyMs = Date.now() - t0
         lastError = `${lane.name}: ${err.message}`
+        const reason = `network error: ${err.message}`
+        console.log(`master-lb: ${lane.name} ${reason}; requesting relaunch`)
+        quarantineLane(lane, reason)
         if (attempt + 1 < order.length) continue
         return json(res, 502, { error: "all lanes failed", detail: lastError })
       }
