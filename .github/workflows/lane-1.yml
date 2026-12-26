@@ -49,6 +49,12 @@ jobs:
           chmod +x "$RUNNER_TEMP/cloudflared"
           "$RUNNER_TEMP/cloudflared" --version
 
+      - name: Setup Cloudflare WARP proxy
+        id: warp
+        run: |
+          set -euo pipefail
+          bash .github/scripts/setup-warp.sh 40000
+
       - name: Start zen-proxy lane-1 and Cloudflare quick tunnel
         id: start
         env:
@@ -58,6 +64,7 @@ jobs:
           INPUT_AUTO_SYNC: ${{ inputs.auto_sync }}
           SECRET_PROXY_KEY: ${{ secrets.PROXY_KEY }}
           SECRET_ZEN_KEY: ${{ secrets.ZEN_KEY }}
+          WARP_PROXY: ${{ steps.warp.outputs.proxy }}
         run: |
           set -euo pipefail
 
@@ -97,14 +104,31 @@ jobs:
           PROXY_LOG="$RUNNER_TEMP/zen-proxy.log"
           CF_LOG="$RUNNER_TEMP/cloudflared.log"
 
-          env -u RUNNER_TRACKING_ID \
-            HOST="127.0.0.1" \
-            PORT="$PORT" \
-            PROXY_KEY="$PROXY_KEY_VAL" \
-            ZEN_KEY="${SECRET_ZEN_KEY:-}" \
-            TRUST_FORWARDED="1" \
-            AUTO_SYNC="$AUTO_SYNC_VAL" \
-            ZEN_PROXY_CONFIG="$CFG_DIR/zen-proxy.json" \
+          LANE_ENV=(
+            HOST="127.0.0.1"
+            PORT="$PORT"
+            PROXY_KEY="$PROXY_KEY_VAL"
+            ZEN_KEY="${SECRET_ZEN_KEY:-}"
+            TRUST_FORWARDED="1"
+            AUTO_SYNC="$AUTO_SYNC_VAL"
+            ZEN_PROXY_CONFIG="$CFG_DIR/zen-proxy.json"
+          )
+          if [ -n "${WARP_PROXY:-}" ]; then
+            echo "Routing zen-proxy upstream traffic through WARP proxy: ${WARP_PROXY}"
+            LANE_ENV+=(
+              HTTPS_PROXY="$WARP_PROXY"
+              HTTP_PROXY="$WARP_PROXY"
+              ALL_PROXY="$WARP_PROXY"
+              https_proxy="$WARP_PROXY"
+              http_proxy="$WARP_PROXY"
+              all_proxy="$WARP_PROXY"
+              NO_PROXY="127.0.0.1,localhost,::1"
+              no_proxy="127.0.0.1,localhost,::1"
+            )
+          else
+            echo "WARP proxy unavailable; running lane without WARP."
+          fi
+          env -u RUNNER_TRACKING_ID "${LANE_ENV[@]}" \
             nohup bun zen-proxy.mjs </dev/null >"$PROXY_LOG" 2>&1 &
           PROXY_PID=$!
           echo "$PROXY_PID" > "$RUNNER_TEMP/zen-proxy.pid"
